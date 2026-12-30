@@ -1,0 +1,167 @@
+/// Agent launching, sleeping, restoring and repository lookup without real processes.
+namespace bterm
+
+test "an agent is the foreground child of its shell, and its running commands are seen" {
+    let procs = ag_parse_ps("  10     1    10    20 -zsh\n  20    10    20    20 claude\n  21    10    21    20 sleep\n  30    20    30    20 /bin/zsh\n  40     1    40    40 zsh\nbroken\n")
+    assert procs.len() == 5
+    assert ag_foreground(procs.view_of(), 10) == .Some(20)
+    assert ag_foreground(procs.view_of(), 40) is .None && ag_foreground(procs.view_of(), 0) is .None
+    assert ag_has_shell_child(procs.view_of(), 20) && !ag_has_shell_child(procs.view_of(), 21)
+}
+
+test "repositories, worktrees and detached heads are read from their files" {
+    provide { std.sys.MemFs } {
+        let made = try {
+            std.sys.Fs.make_dir_all("/r/app/.git/worktrees/fix")?
+            std.sys.Fs.make_dir_all("/r/app/src/deep")?
+            std.sys.Fs.make_dir_all("/w/fix")?
+            std.sys.Fs.make_dir_all("/r/loose/.git")?
+            std.sys.Fs.make_dir_all("/plain")?
+            sbt_write("/r/app/.git/HEAD", "ref: refs/heads/feat/one\n")?
+            sbt_write("/r/app/.git/worktrees/fix/HEAD", "ref: refs/heads/fix\n")?
+            sbt_write("/w/fix/.git", "gitdir: /r/app/.git/worktrees/fix\n")?
+            sbt_write("/r/loose/.git/HEAD", "0123456789abcdef\n")?
+            true
+        } catch { _ => false }
+        assert made
+        assert ag_repo("/r/app/src/deep") == AgRepo { name: "app", branch: "feat/one" }
+        assert ag_repo("/w/fix") == AgRepo { name: "app", branch: "fix" }
+        assert ag_repo("/r/loose") == AgRepo { name: "loose", branch: "0123456" }
+        assert ag_repo("/plain") == AgRepo { name: "", branch: "" } && ag_repo("").name == ""
+    }
+}
+
+test "agents are found in PATH and in the usual folders" {
+    provide { std.sys.MemFs } {
+        let made = try {
+            std.sys.Fs.make_dir_all("/h/.local/bin")?
+            std.sys.Fs.make_dir_all("/x")?
+            sbt_write("/h/.local/bin/claude", "")?
+            sbt_write("/x/codex", "")?
+            true
+        } catch { _ => false }
+        assert made
+        let found = ag_installed("/h", "/x:relative")
+        assert found.len() == 2 && AG_TOOLS[found[0]].0 == "claude" && AG_TOOLS[found[1]].0 == "codex"
+        assert ag_installed("/h", "").len() == 1
+    }
+}
+
+test "the tab list survives a round trip and rejects unsafe ids" {
+    let m = sbt_model(3)
+    m.panes[0].agent = .Some(.Claude)
+    m.panes[0].conv_id = "id-1"
+    m.panes[0].cwd = "/a b"
+    m.panes[1].cwd = "/plain"
+    let gone = m.panes[2].id
+    let _ = m.panes.try_remove(2)
+    m.dormant.push(AgDormant { pane: gone, agent: .Some(.Pi), conv_id: "p1", cwd: "/p", title: "Later" })
+    let out = std.bytes.Bytes.new()
+    ag_snapshot(m, mut out, true)
+    let tabs = ag_parse_tabs(out.into_str_lossy())
+    assert tabs.len() == 3 && ag_front_tab(tabs.view_of()) == 2
+    assert tabs[0] == AgSavedTab { active: false, agent: .Some(.Claude), conv_id: "id-1", cwd: "/a b", title: "Task 0" }
+    assert tabs[1].agent is .None && tabs[1].cwd == "/plain"
+    assert tabs[2] == AgSavedTab { active: true, agent: .Some(.Pi), conv_id: "p1", cwd: "/p", title: "Later" }
+    let bad = ag_parse_tabs("1\tclaude\t$(x)\t/a\tT\nshort\n")
+    assert bad.len() == 1 && bad[0].agent is .None && bad[0].conv_id == ""
+
+    let fresh = sbt_model(1)
+    ag_restore(mut fresh, tabs.view_of(), 2)
+    assert fresh.ws.tabs.len() == 3 && fresh.ws.active == 2 && fresh.dormant.len() == 2
+    assert sb_tab_state(fresh, 0) == .Asleep && sb_tab_state(fresh, 1) == .None && sb_tab_state(fresh, 2) == .Asleep
+    assert bt_tab_label(fresh, fresh.ws.tabs[0], 0) == "Task 0" && bt_tab_label(fresh, fresh.ws.tabs[2], 2) == "Later"
+    assert bt_tab_label(fresh, fresh.ws.tabs[1], 1) == "plain"
+    let again = std.bytes.Bytes.new()
+    ag_snapshot(fresh, mut again, true)
+    assert ag_parse_tabs(again.into_str_lossy())[0] == tabs[0]
+    let _ = ly_close_tab(mut fresh.ws, 0)
+    ag_drop_closed(mut fresh)
+    assert fresh.dormant.len() == 1
+}
+
+test "a question shows as waiting until it is answered or the agent works again" {
+    assert ag_is_report(.Notification { title: "xeno", body: "blocked" })
+    assert !ag_is_report(.Notification { title: "xeno", body: "other" })
+    let m = sbt_model(3)
+    assert sb_waiting(m) == 0 && ag_next_waiting(m) is .None
+    m.ws.tabs[1].alerts = 1
+    assert ag_next_waiting(m) == .Some(1)
+    let fit = sb_fit(m)
+    m.panes[0].blocked = true
+    assert sb_waiting(m) == 1 && sb_tab_state(m, 0) == .Blocked && ag_next_waiting(m) == .Some(0) && sb_fit(m) <= fit
+    let (nodes, bytes) = cht_pack_a11y(m)
+    assert cht_has_selectable_button(nodes.view_of(), bytes.view_of(), "Task 0, needs you", false)
+    assert cht_count_unlabeled_buttons(nodes.view_of()) == 0
+    ag_note_title(mut m.panes[0], .Working, .Idle, 10)
+    assert m.panes[0].blocked && m.panes[0].check_ns == 10
+    ag_note_title(mut m.panes[0], .Idle, .Working, 20)
+    assert !m.panes[0].blocked
+}
+
+test "a sleeping tab keeps its title, ignores shutdown titles and forgets an agent that ended" {
+    let m = sbt_model(1)
+    ag_lay_down(mut m.panes[0], .Some(.Claude), "id-1", "Fix login")
+    m.panes[0].rest = .Asleep { left: false, since_ns: 1000000000 }
+    m.panes[0].title = "~/x"
+    assert sb_tab_state(m, 0) == .Asleep && bt_tab_label(m, m.ws.tabs[0], 0) == "Fix login"
+    ag_note_title(mut m.panes[0], .Idle, .Idle, 1500000000)
+    assert m.panes[0].rest is .Asleep { .. }
+    ag_note_title(mut m.panes[0], .None, .Idle, 9000000000)
+    assert m.panes[0].rest == .Awake && m.panes[0].kept_title == "" && m.panes[0].check_ns > 9000000000
+    m.panes[0].agent_pid = 7
+    ag_note_title(mut m.panes[0], .Idle, .None, 9900000000)
+    m.panes[0].title = "~/x"
+    m.panes[0].shell_pid = 5
+    let running = ag_parse_ps("5 1 5 7 zsh\n7 5 7 7 claude\n")
+    let ended = ag_parse_ps("5 1 5 5 zsh\n")
+    provide { std.sys.MemFs } {
+        ag_identify(mut m.panes[0], "/h", running.view_of())
+        assert m.panes[0].conv_id == "id-1" && sb_tab_state(m, 0) == .Idle
+        ag_identify(mut m.panes[0], "/h", ended.view_of())
+    }
+    assert m.panes[0].agent is .None && m.panes[0].conv_id == "" && sb_tab_state(m, 0) == .None
+}
+
+test "the launcher lists the current folder first and searches the rest" {
+    let m = sbt_model(2)
+    for i in 0u64..8u64 { m.convs.push(sbt_conv("c${i}", "Old ${i}", "/home/orbit", "")) }
+    m.panes[0].conv_id = "c0"
+    let tools: [u64; 2] = [0, 3]
+    let folders: [str; 2] = ["/here", "/home/orbit"]
+    let commands = km_palette_entries_for(.MacOs, km_default(.MacOs))
+    let all = ag_launcher_entries(m, tools, "/here", folders, true, commands.view_of())
+    let shown = km_filter_palette(all.view_of(), "")
+    // Two agents, one worktree, the other tab and five conversations.
+    assert shown.len() == 9
+    assert all[shown[0]].pick == .Agent { tool: 0, worktree: false } && all[shown[0]].cwd == "/here"
+    assert all[shown[1]].pick == .Agent { tool: 0, worktree: true }
+    assert all[shown[3]].pick is .Tab(_) && all[shown[4]].id == "c1"
+    let orbit = km_filter_palette(all.view_of(), "codex orbit")
+    assert orbit.len() == 1 && all[orbit[0]].cwd == "/home/orbit"
+    assert km_filter_palette(all.view_of(), "old").len() == 7
+    let split = km_filter_palette(all.view_of(), "split right")
+    assert split.len() == 1 && all[split[0]].action == .SplitRight
+}
+
+test "idle minutes step through fixed values" {
+    assert ag_step_minutes(0, 1) == 15 && ag_step_minutes(20, 1) == 30 && ag_step_minutes(240, 1) == 240
+    assert ag_step_minutes(20, -1) == 15 && ag_step_minutes(15, -1) == 0 && ag_step_minutes(0, -1) == 0
+}
+
+test "sidebar text and marks stand out on every theme" {
+    for i in 0..BT_THEME_NAMES.len() {
+        let theme = bt_theme_or_default(BT_THEME_NAMES[i], .Dark)
+        assert ui.terminal.srgb_contrast_ratio(sb_legible_rgb(sb_mix(theme.fg, theme.bg, 0.4), theme.bg, 5.0), theme.bg) >= 5.0
+        assert ui.terminal.srgb_contrast_ratio(sb_legible_rgb(theme.ansi[3], theme.bg, 5.0), theme.bg) >= 5.0
+        assert ui.terminal.srgb_contrast_ratio(sb_legible_rgb(theme.ansi[4], theme.bg, 3.5), theme.bg) >= 3.5
+        assert ui.terminal.srgb_contrast_ratio(sb_legible_rgb(theme.fg, theme.bg, 7.0), theme.bg) >= 7.0
+    }
+}
+
+test "new ids are valid and the hook settings are plain JSON" {
+    let .Some(id) = (provide { std.sys.Random.Live } { ag_new_id() }) else { assert false; return }
+    assert id.len() == 36 && ss_valid_id(id) && id.byte(14) == '4'
+    let ok = try { let _ = std.json.Cursor.new(std.bytes.of_str(AG_CLAUDE_HOOKS).view_of()).kind()?; true } catch { _ => false }
+    assert ok
+}

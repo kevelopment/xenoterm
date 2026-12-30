@@ -33,6 +33,9 @@ priv enum BtAction {
     ToggleQuickTerminal,
     ToggleSidebar,
     SearchConversations,
+    OpenLauncher,
+    NextWaiting,
+    SleepTab,
     OpenSettings,
     OpenPalette,
     OpenFind,
@@ -89,6 +92,23 @@ priv struct BtPaletteEntry {
     shortcut: str,
     action: BtAction,
     theme_idx: Option<u64>,
+    priv pick: BtPick = .Action,
+    /// Secondary text at the end of the row, such as a folder. Searched like the title.
+    priv detail: str = "",
+    /// Conversation and folder that `pick` refers to.
+    priv id: str = "",
+    priv cwd: str = "",
+    /// Only listed once something is typed.
+    priv on_search: bool = false,
+}
+
+/// What choosing an entry does. The launcher adds agents, open tabs and saved conversations.
+@derive(Copy, Eq, Show)
+priv enum BtPick {
+    Action,
+    Agent { tool: u64, worktree: bool },
+    Tab(u64),
+    Conv(SsAgent),
 }
 
 /// Returns `true` when `s` starts with ASCII `prefix`, compared without regard to ASCII case.
@@ -110,7 +130,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 48] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 51] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -146,6 +166,9 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 48] = [
     (BtAction.ToggleQuickTerminal, "toggle_quick_terminal"),
     (BtAction.ToggleSidebar, "toggle_sidebar"),
     (BtAction.SearchConversations, "search_conversations"),
+    (BtAction.OpenLauncher, "toggle_launcher"),
+    (BtAction.NextWaiting, "next_waiting"),
+    (BtAction.SleepTab, "sleep_tab"),
     (BtAction.OpenSettings, "open_config"),
     (BtAction.OpenPalette, "toggle_command_palette"),
     (BtAction.OpenFind, "start_search"),
@@ -438,7 +461,10 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Cmd+Shift+,", platform, .ReloadConfig)
             km_set_default(mut bindings, "Cmd+Up", platform, .JumpPrevPrompt)
             km_set_default(mut bindings, "Cmd+Down", platform, .JumpNextPrompt)
-            km_set_default(mut bindings, "Cmd+K", platform, .ClearScrollback)
+            km_set_default(mut bindings, "Cmd+K", platform, .OpenLauncher)
+            km_set_default(mut bindings, "Cmd+Shift+K", platform, .ClearScrollback)
+            km_set_default(mut bindings, "Cmd+J", platform, .NextWaiting)
+            km_set_default(mut bindings, "Cmd+Shift+S", platform, .SleepTab)
         },
         .Other => {
             km_set_default(mut bindings, "Ctrl+Shift+T", platform, .NewTab)
@@ -480,7 +506,10 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Ctrl+Shift+,", platform, .ReloadConfig)
             km_set_default(mut bindings, "Ctrl+Shift+Up", platform, .JumpPrevPrompt)
             km_set_default(mut bindings, "Ctrl+Shift+Down", platform, .JumpNextPrompt)
-            km_set_default(mut bindings, "Ctrl+Shift+K", platform, .ClearScrollback)
+            km_set_default(mut bindings, "Ctrl+Shift+K", platform, .OpenLauncher)
+            km_set_default(mut bindings, "Ctrl+Alt+Shift+K", platform, .ClearScrollback)
+            km_set_default(mut bindings, "Ctrl+Shift+J", platform, .NextWaiting)
+            km_set_default(mut bindings, "Ctrl+Shift+S", platform, .SleepTab)
         },
     }
     BtKeymap { bindings, send_texts }
@@ -616,6 +645,9 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .ToggleQuickTerminal
         | .ToggleSidebar
         | .SearchConversations
+        | .OpenLauncher
+        | .NextWaiting
+        | .SleepTab
         | .OpenSettings
         | .OpenPalette
         | .OpenFind
@@ -928,7 +960,7 @@ priv fn km_palette_entries_for(
     km: BtKeymap,
 ) -> Vec<BtPaletteEntry> {
     let bindings = km.bindings.view_of()
-    let out: Vec<BtPaletteEntry> = Vec.with_capacity(34 + BT_THEME_NAMES.len())
+    let out: Vec<BtPaletteEntry> = Vec.with_capacity(39 + BT_THEME_NAMES.len())
 
     km_push_palette_cmd(mut out, bindings, platform, "New Tab", "Tabs", .NewTab)
     km_push_palette_cmd(mut out, bindings, platform, "Close Tab", "Tabs", .CloseTab)
@@ -936,6 +968,10 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Previous Tab", "Tabs", .PrevTab)
     km_push_palette_cmd(mut out, bindings, platform, "Move Tab Left", "Tabs", .MoveTabLeft)
     km_push_palette_cmd(mut out, bindings, platform, "Move Tab Right", "Tabs", .MoveTabRight)
+
+    km_push_palette_cmd(mut out, bindings, platform, "Launcher", "Agents", .OpenLauncher)
+    km_push_palette_cmd(mut out, bindings, platform, "Go to Next Waiting Tab", "Agents", .NextWaiting)
+    km_push_palette_cmd(mut out, bindings, platform, "Put Agent to Sleep", "Agents", .SleepTab)
 
     km_push_palette_cmd(mut out, bindings, platform, "Split Right", "Panes", .SplitRight)
     km_push_palette_cmd(mut out, bindings, platform, "Split Down", "Panes", .SplitDown)
@@ -1028,7 +1064,8 @@ priv fn km_entry_matches_query(entry: BtPaletteEntry, query: str) -> bool {
         }
         let in_title: bool = km_contains_ascii_ci(entry.title, query, tok_start, pos)
         let in_cat: bool = km_contains_ascii_ci(entry.category, query, tok_start, pos)
-        if !in_title && !in_cat {
+        let in_detail: bool = km_contains_ascii_ci(entry.detail, query, tok_start, pos)
+        if !in_title && !in_cat && !in_detail {
             return false
         }
     }
@@ -1036,14 +1073,15 @@ priv fn km_entry_matches_query(entry: BtPaletteEntry, query: str) -> bool {
 }
 
 /// Filters `entries` with an ASCII case-insensitive multi-token substring match across each
-/// entry's `title` and `category`. Every whitespace-separated token must match at least one of
-/// the two fields; an empty or whitespace-only query returns every index in order.
+/// entry's `title`, `category` and `detail`. Every whitespace-separated token must match at least one
+/// of these; an empty or whitespace-only query returns every index in order except `on_search` ones.
 priv fn km_filter_palette(entries: [BtPaletteEntry], query: str) -> Vec<u64> {
     let n: u64 = entries.len()
     let hits: Vec<u64> = Vec.new<u64>()
+    let blank = query.trim().is_empty()
     let i: u64 = 0u64
     while i < n {
-        if km_entry_matches_query(entries[i], query) {
+        if !(blank && entries[i].on_search) && km_entry_matches_query(entries[i], query) {
             hits.push(i)
         }
         i += 1u64

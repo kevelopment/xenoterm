@@ -768,6 +768,11 @@ pub fn LocalSession.send(
     session.flush_tx()?
 }
 
+/// Process id of the child on the terminal.
+pub fn LocalSession.process_id(session: LocalSession) -> u32 {
+    session.handle.process_id().raw()
+}
+
 /// Resizes the PTY window.
 pub fn LocalSession.resize(
     session: LocalSession,

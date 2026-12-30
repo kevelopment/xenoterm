@@ -1,0 +1,825 @@
+/// Agent sessions (`namespace bterm`): which agents are installed, how they start and resume, which
+/// process runs in a pane, the repository of a folder, and the saved tab list. `main.blood` owns
+/// when any of this runs. Nothing here stays in memory or in the background between calls.
+namespace bterm
+
+/// Command and display name of every agent the launcher looks for, in list order.
+priv const AG_TOOLS: [(str, str); 11] = [
+    ("claude", "Claude Code"),
+    ("omp", "omp"),
+    ("pi", "pi"),
+    ("codex", "Codex"),
+    ("opencode", "OpenCode"),
+    ("gemini", "Gemini"),
+    ("cursor-agent", "Cursor"),
+    ("copilot", "Copilot"),
+    ("amp", "Amp"),
+    ("droid", "Droid"),
+    ("aider", "Aider"),
+]
+priv const AG_MAX_FOLDERS: u64 = 12
+priv const AG_RECENT_CONVS: u64 = 5
+/// Time Claude Code gets to register its session after its first title.
+priv const AG_REGISTER_NS: u64 = 1500000000
+/// Time a resumed agent gets to show up before its tab counts as a plain shell again.
+priv const AG_START_NS: u64 = 15000000000
+priv const AG_ENDED_NS: u64 = 500000000
+priv const AG_SHUTDOWN_NS: u64 = 3000000000
+/// How long a tab must stay in front before its agent wakes, and until when a busy shell is retried.
+priv const AG_WAKE_NS: u64 = 400000000
+priv const AG_WAKE_GIVE_UP_NS: u64 = 10000000000
+
+/// Title and body that mark a notification as a status report from the hooks below.
+priv const AG_REPORT_TITLE: str = "xeno"
+priv const AG_REPORT_BLOCKED: str = "blocked"
+
+/// Settings passed to the Claude Code sessions Xenoterm starts, next to the user's own. Claude Code
+/// prints the sequence itself, so a question reaches the terminal the moment it is asked.
+priv const AG_CLAUDE_HOOKS: str = "{\"hooks\":{\"PermissionRequest\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"printf '{\\\"terminalSequence\\\":\\\"\\\\\\\\u001b]777;notify;xeno;blocked\\\\\\\\u0007\\\"}'\"}]}]}}\n"
+
+/// Whether an agent runs in a pane or waits to be resumed.
+@derive(Copy, Eq, Show)
+priv enum AgRest {
+    Awake,
+    /// Stopped by the user or after a long idle time. `left` once the tab has been in the background,
+    /// because coming back to it is what resumes the agent.
+    Asleep { left: bool, since_ns: u64 },
+}
+
+/// A tab from the last run that has no shell until it is opened.
+priv struct AgDormant {
+    pane: PaneId,
+    agent: Option<SsAgent>,
+    conv_id: str,
+    cwd: str,
+    title: str,
+}
+
+/// One line of the saved tab list.
+@derive(Eq, Show)
+priv struct AgSavedTab {
+    active: bool,
+    agent: Option<SsAgent>,
+    conv_id: str,
+    cwd: str,
+    title: str,
+}
+
+@derive(Copy, Eq, Show)
+priv struct AgProc { pid: u64, ppid: u64, pgid: u64, tpgid: u64, shell: bool }
+
+/// Repository name and branch of a folder. Both are empty outside a repository.
+@derive(Eq, Show)
+priv struct AgRepo { name: str, branch: str }
+
+/// Folders searched for agents. An app opened from the Finder has almost nothing in `PATH`, so the
+/// usual install folders are searched as well.
+priv fn ag_bin_dirs(home: str, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for dir in path.split(":") {
+        if dir.starts_with("/") { out.push(dir.clone()) }
+    }
+    for dir in [".local/bin", ".claude/local", ".bun/bin", ".npm-global/bin", ".volta/bin", ".cargo/bin",
+        ".local/share/mise/shims", ".opencode/bin", "go/bin"] {
+        out.push("${home}/${dir}")
+    }
+    out.push("/opt/homebrew/bin")
+    out.push("/usr/local/bin")
+    let node = "${home}/.nvm/versions/node"
+    for version in ss_list(node) { out.push("${node}/${version.name}/bin") }
+    out
+}
+
+/// Indexes into `AG_TOOLS` of the agents installed here.
+priv fn ag_installed(home: str, path: str) -> Vec<u64> needs { std.sys.Fs } {
+    let dirs = ag_bin_dirs(home, path)
+    let out: Vec<u64> = []
+    for i in 0..AG_TOOLS.len() {
+        for dir in dirs.view_of() {
+            let there = try { std.sys.Fs.exists("${dir}/${AG_TOOLS[i].0}")? } catch { _ => false }
+            if there {
+                out.push(i)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Writes the hook settings if needed and returns the flag that loads them, or nothing on failure.
+priv fn ag_claude_flags() -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = ss_index_dir() else { return "" }
+    let path = "${dir}/claude-hooks.json"
+    let current: str = try { std.sys.Fs.read_regular_bounded(path, 65536)?.into_str_lossy() } catch { _ => "" }
+    if current != AG_CLAUDE_HOOKS {
+        let written = try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(path, AG_CLAUDE_HOOKS)?
+            true
+        } catch { _ => false }
+        if !written { return "" }
+    }
+    " --settings '${path.replace("'", "'\\''")}'"
+}
+
+/// Random id in the form omp and pi accept for a new session.
+priv fn ag_new_id() -> Option<str> needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(16)? } catch { _ => return .None }
+    if raw.len() != 16 { return .None }
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        out.push_hex(raw[i].to_u64(), 2, .Lower)
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Reads `ps -axo pid=,ppid=,pgid=,tpgid=,comm=`.
+priv fn ag_parse_ps(text: str) -> Vec<AgProc> {
+    let out: Vec<AgProc> = []
+    for line in text.lines() {
+        let f: Vec<str> = []
+        for part in line.split(" ") {
+            if !part.is_empty() { f.push(part.clone()) }
+        }
+        if f.len() < 5 { continue }
+        let name = f[4].clone()
+        let shell = name.ends_with("/sh") || name.ends_with("/bash") || name.ends_with("/zsh")
+            || name == "sh" || name == "bash" || name == "zsh"
+        out.push(AgProc { pid: ss_parse_u64(f[0]), ppid: ss_parse_u64(f[1]), pgid: ss_parse_u64(f[2]), tpgid: ss_parse_u64(f[3]), shell })
+    }
+    out
+}
+
+priv fn ag_processes() -> Vec<AgProc> needs { std.sys.Process } {
+    try {
+        let out = std.sys.Process.run(std.sys.Command { args: ["-axo", "pid=,ppid=,pgid=,tpgid=,comm="], ..std.sys.command("/bin/ps") })?
+        ag_parse_ps(out.stdout)
+    } catch {
+        _ => Vec.new<AgProc>(),
+    }
+}
+
+/// The job in the foreground of the shell `shell_pid`, or `.None` at its prompt.
+priv fn ag_foreground(procs: [AgProc], shell_pid: u64) -> Option<u64> {
+    if shell_pid == 0 { return .None }
+    for p in procs {
+        if p.ppid == shell_pid && p.pgid == p.tpgid && p.pid == p.pgid { return .Some(p.pid) }
+    }
+    .None
+}
+
+/// Whether `pid` started a shell, such as a command left running in the background.
+priv fn ag_has_shell_child(procs: [AgProc], pid: u64) -> bool {
+    for p in procs {
+        if p.ppid == pid && p.shell { return true }
+    }
+    false
+}
+
+/// Conversation id Claude Code registered for its process.
+priv fn ag_claude_id(home: str, pid: u64) -> Option<str> needs { std.sys.Fs } {
+    let id: str = try {
+        let raw = std.sys.Fs.read_regular_bounded("${home}/.claude/sessions/${pid}.json", 65536)?
+        std.json.Cursor.new(raw.view_of()).str_or("sessionId", "")?
+    } catch { _ => "" }
+    if ss_valid_id(id) { .Some(id) } else { .None }
+}
+
+/// Agents save nothing before the first prompt, and only a saved conversation can be resumed.
+priv fn ag_is_saved(home: str, agent: SsAgent, id: str) -> bool needs { std.sys.Fs } {
+    let root = match agent {
+        .Claude => "${home}/.claude/projects",
+        .Omp => "${home}/.omp/agent/sessions",
+        .Pi => "${home}/.pi/agent/sessions",
+    }
+    for folder in ss_list(root) {
+        for f in ss_list("${root}/${folder.name}") {
+            if f.name.ends_with(".jsonl") && f.name.contains(id) { return true }
+        }
+    }
+    false
+}
+
+/// Pid of another live process that holds the Claude conversation.
+priv fn ag_running_elsewhere(home: str, id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(pid) = ss_claude_pid(home, id) else { return .None }
+    if ag_signal(pid, "-0") { .Some(pid) } else { .None }
+}
+
+priv fn ag_signal(pid: u64, signal: str) -> bool needs { std.sys.Process } {
+    if pid < 2 { return false }
+    try {
+        let _ = std.sys.Process.run(std.sys.Command { args: [signal.clone(), "${pid}"], ..std.sys.command("/bin/kill") })?
+        true
+    } catch { _ => false }
+}
+
+/// The resume command, with the hooks for Claude Code.
+priv fn ag_resume_command(agent: SsAgent, id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(command) = ss_resume_command(agent, id) else { return .None }
+    .Some(if agent is .Claude { "${command}${ag_claude_flags()}" } else { command })
+}
+
+priv fn ag_existing_dir(path: str) -> str needs { std.sys.Fs } {
+    let there = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if there { path.clone() } else { "" }
+}
+
+priv fn ag_base(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    path[start..end].clone()
+}
+
+priv fn ag_parent(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    if end <= 1 { "" } else { path[0..end - 1].clone() }
+}
+
+priv fn ag_branch(head: str) -> str {
+    let line = head.trim()
+    if line.starts_with("ref: refs/heads/") { return line["ref: refs/heads/".len()..line.len()].clone() }
+    if line.len() >= 7 && !line.starts_with("ref:") { line[0..line.floor_char_boundary(7)].clone() } else { "" }
+}
+
+/// Reads the repository of `cwd` from its files. A worktree keeps the name of its main repository.
+priv fn ag_repo(cwd: str) -> AgRepo needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    for _ in 0..40 {
+        if !dir.starts_with("/") { break }
+        let dot = "${dir}/.git"
+        let head: str = try { std.sys.Fs.read_regular_bounded("${dot}/HEAD", 4096)?.into_str_lossy() } catch { _ => "" }
+        if !head.is_empty() { return AgRepo { name: ag_base(dir), branch: ag_branch(head) } }
+        let link: str = try { std.sys.Fs.read_regular_bounded(dot, 4096)?.into_str_lossy() } catch { _ => "" }
+        if link.starts_with("gitdir: ") {
+            let git = link["gitdir: ".len()..link.len()].trim().clone()
+            if !git.starts_with("/") { git = "${dir}/${git}" }
+            let linked: str = try { std.sys.Fs.read_regular_bounded("${git}/HEAD", 4096)?.into_str_lossy() } catch { _ => "" }
+            let common = ag_parent(ag_parent(git))
+            let name = if git.contains("/.git/worktrees/") { ag_base(ag_parent(common)) } else { ag_base(dir) }
+            return AgRepo { name, branch: ag_branch(linked) }
+        }
+        dir = ag_parent(dir)
+    }
+    AgRepo { name: "", branch: "" }
+}
+
+priv fn ag_render_tab(mut out: std.bytes.Bytes, t: AgSavedTab) {
+    out.push_str(if t.active { "1" } else { "0" })
+    out.push_byte(9)
+    out.push_str(match t.agent { .Some(a) => ss_agent_key(a), .None => "-" })
+    for field in [t.conv_id.clone(), t.cwd.clone(), t.title.clone()] {
+        out.push_byte(9)
+        ss_push_line(mut out, field, 4096)
+    }
+    out.push_byte(10)
+}
+
+priv fn ag_parse_tabs(text: str) -> Vec<AgSavedTab> {
+    let out: Vec<AgSavedTab> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() != 5 || out.len() >= LY_MAX_TABS { continue }
+        let agent: Option<SsAgent> = if ss_valid_id(f[2]) { ss_parse_agent(f[1]) } else { .None }
+        out.push(AgSavedTab {
+            active: f[0] == "1", agent, conv_id: if agent is .Some(_) { f[2].clone() } else { "" },
+            cwd: f[3].clone(), title: f[4].clone(),
+        })
+    }
+    out
+}
+
+/// The tabs of `m` as they are saved for the next run.
+priv fn ag_snapshot(m: BtWinModel, mut out: std.bytes.Bytes, mark_active: bool) {
+    for i in 0..m.ws.tabs.len() {
+        let pane = m.ws.tabs[i].focused
+        let active = mark_active && i == m.ws.active
+        if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
+            let known = m.panes[pi].agent is .Some(_) && !m.panes[pi].conv_id.is_empty()
+            ag_render_tab(mut out, AgSavedTab {
+                active, agent: if known { m.panes[pi].agent } else { .None },
+                conv_id: if known { m.panes[pi].conv_id.clone() } else { "" },
+                cwd: m.panes[pi].cwd.clone(), title: if known { sb_title_state(bt_tab_label(m, m.ws.tabs[i], i)).1 } else { "" },
+            })
+        } else if ag_find_dormant(m, pane) is .Some(di) {
+            let d = m.dormant[di]
+            ag_render_tab(mut out, AgSavedTab { active, agent: d.agent, conv_id: d.conv_id.clone(), cwd: d.cwd.clone(), title: d.title.clone() })
+        }
+    }
+}
+
+priv fn ag_find_dormant(m: BtWinModel, pane: PaneId) -> Option<u64> {
+    for i in 0..m.dormant.len() {
+        if m.dormant[i].pane == pane { return .Some(i) }
+    }
+    .None
+}
+
+/// The next tab that needs the user after the active one: questions first, then unseen results.
+priv fn ag_next_waiting(m: BtWinModel) -> Option<u64> {
+    let n = m.ws.tabs.len()
+    for blocked in [true, false] {
+        for step in 1..n {
+            let i = (m.ws.active + step) % n
+            let wants = if blocked { sb_tab_state(m, i) == .Blocked } else { m.ws.tabs[i].alerts > 0 }
+            if wants { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Everything Cmd+K offers. Without a query only the current folder, the open tabs and the latest
+/// conversations show; typing also searches other folders, older conversations and commands.
+priv fn ag_launcher_entries(m: BtWinModel, tools: [u64], here: str, folders: [str], in_repo: bool, commands: [BtPaletteEntry]) -> Vec<BtPaletteEntry> {
+    let out: Vec<BtPaletteEntry> = []
+    for f in 0..folders.len() + 1 {
+        let cwd = if f == 0 { here.clone() } else { folders[f - 1].clone() }
+        if f > 0 && cwd == here { continue }
+        for tool in tools {
+            out.push(BtPaletteEntry {
+                title: AG_TOOLS[tool].1.clone(), category: "New session", shortcut: "", action: .Unbound, theme_idx: .None,
+                pick: .Agent { tool, worktree: false }, detail: sb_folder(m, cwd), cwd: cwd.clone(), on_search: f > 0,
+            })
+            if AG_TOOLS[tool].0 == "claude" && f == 0 && in_repo {
+                out.push(BtPaletteEntry {
+                    title: "Claude Code in a new worktree", category: "New session", shortcut: "", action: .Unbound, theme_idx: .None,
+                    pick: .Agent { tool, worktree: true }, detail: sb_folder(m, cwd), cwd: cwd.clone(),
+                })
+            }
+        }
+    }
+    for i in 0..m.ws.tabs.len() {
+        if i == m.ws.active { continue }
+        let (_, title) = sb_title_state(bt_tab_label(m, m.ws.tabs[i], i))
+        out.push(BtPaletteEntry {
+            title, category: "Open tabs", shortcut: "", action: .Unbound, theme_idx: .None,
+            pick: .Tab(ly_tab_raw(m.ws.tabs[i].id)), detail: sb_place(m, i),
+        })
+    }
+    let shown: u64 = 0
+    for i in 0..m.convs.len() {
+        if ag_pane_of_conv(m, m.convs[i].id) is .Some(_) { continue }
+        shown += 1
+        out.push(BtPaletteEntry {
+            title: ch_sanitize_title(m.convs[i].title), category: "Resume", shortcut: "", action: .Unbound, theme_idx: .None,
+            pick: .Conv(m.convs[i].agent), detail: "${sb_folder(m, m.convs[i].cwd)} · ${ss_age(m.sb_now_s, m.convs[i].modified_s)}",
+            id: m.convs[i].id.clone(), cwd: m.convs[i].cwd.clone(), on_search: shown > AG_RECENT_CONVS,
+        })
+    }
+    for c in commands {
+        if c.theme_idx is .Some(_) || c.action == .OpenLauncher { continue }
+        out.push(BtPaletteEntry {
+            title: c.title.clone(), category: c.category.clone(), shortcut: c.shortcut.clone(), action: c.action, theme_idx: .None, on_search: true,
+        })
+    }
+    out
+}
+
+/// Recent folders for the launcher: open tabs first, then saved conversations.
+priv fn ag_recent_folders(m: BtWinModel) -> Vec<str> needs { std.sys.Fs } {
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for i in 0..m.panes.len() + m.convs.len() {
+        if out.len() >= AG_MAX_FOLDERS { break }
+        let cwd = if i < m.panes.len() { m.panes[i].cwd.clone() } else { m.convs[i - m.panes.len()].cwd.clone() }
+        if cwd.is_empty() || seen.contains(cwd) { continue }
+        let there = try { std.sys.Fs.exists(cwd)? } catch { _ => false }
+        if there { out.push(cwd.clone()) }
+        seen.push(move cwd)
+    }
+    out
+}
+
+// Host side: everything below runs on the app's loop.
+
+priv fn ag_is_report(ext: vt.OscExtEvent) -> bool {
+    match ext {
+        .Notification { title, body } => title == AG_REPORT_TITLE && body == AG_REPORT_BLOCKED,
+        _ => false,
+    }
+}
+
+/// Keys that answer a question or dismiss it.
+priv fn ag_is_answer(ev: ui.engine.HostEvent) -> bool {
+    ev.kind == ui.engine.EV_KEY && (ev.a == ui.engine.HOST_KEY_ENTER || ev.a == ui.engine.HOST_KEY_ESCAPE)
+        || ev.kind == ui.engine.EV_TEXT && ev.b >= 48 && ev.b <= 57
+}
+
+priv fn ag_report_blocked(mut app: BtApp, wi: u64, pi: u64, now_ns: u64) needs { ui.desktop.Host } {
+    let pane = app.wins[wi].model.panes[pi].id
+    app.wins[wi].model.panes[pi].blocked = true
+    app.wins[wi].model.dirty = true
+    bt_alert_pane(mut app.wins[wi].model, pane, now_ns)
+    if app.wins[wi].model.is_focused { return }
+    let (_, title) = sb_title_state(app.wins[wi].model.panes[pi].title)
+    let _ = try {
+        ui.desktop.notify(ui.desktop.Notification { title: "An agent needs you", body: title, identifier: .Some("xeno-pane-${ly_pane_raw(pane)}") })?
+        true
+    } catch { _ => false }
+}
+
+/// Follows an agent through its title changes.
+priv fn ag_note_title(mut p: BtPaneEntry, was: SbState, state: SbState, now_ns: u64) {
+    if state == .None {
+        // The shell may have taken the title back because the agent ended.
+        if p.agent_pid > 0 { p.check_ns = now_ns.saturating_add(AG_ENDED_NS) }
+        return
+    }
+    if p.rest is .Asleep { since_ns, .. } {
+        // Titles sent while shutting down do not count as a new start.
+        if now_ns.saturating_sub(since_ns) < AG_SHUTDOWN_NS { return }
+        p.rest = .Awake
+    }
+    p.kept_title = ""
+    if state == .Working {
+        if was != .Working { p.blocked = false }
+        p.quiet_ns = now_ns
+    }
+    if was == .None {
+        p.check_ns = now_ns.saturating_add(AG_REGISTER_NS)
+    } else if was == .Working && state == .Idle {
+        p.check_ns = now_ns
+        p.quiet_ns = now_ns
+        p.repo_stale = true
+    }
+}
+
+priv fn ag_forget(mut p: BtPaneEntry) {
+    p.agent = .None
+    p.conv_id = ""
+    p.agent_pid = 0
+    p.blocked = false
+    p.kept_title = ""
+}
+
+/// Finds the agent running in `p` and its current conversation, which `/clear` can change. Forgets
+/// both when there is no agent. A pane whose title carries an agent's mark keeps what it knows.
+priv fn ag_identify(mut p: BtPaneEntry, home: str, procs: [AgProc]) needs { std.sys.Fs } {
+    if sb_title_state(p.title).0 == .None && p.rest == .Awake {
+        let job = ag_foreground(procs, p.shell_pid)
+        if (job is .None) || p.agent_pid > 0 && job != .Some(p.agent_pid) {
+            ag_forget(mut p)
+            return
+        }
+    }
+    if p.agent_pid == 0 {
+        let .Some(pid) = ag_foreground(procs, p.shell_pid) else { return }
+        if p.agent is .None | .Some(.Claude) {
+            let .Some(id) = ag_claude_id(home, pid) else { return }
+            p.agent = .Some(.Claude)
+            p.conv_id = id
+        }
+        p.agent_pid = pid
+    } else if p.agent == .Some(.Claude) {
+        if ag_claude_id(home, p.agent_pid) is .Some(id) { p.conv_id = id }
+    }
+}
+
+priv fn ag_type(mut app: BtApp, mux_id: u64, command: str, mux: view BtMux) needs { pty.PtySys, std.os.Libc, std.Log } {
+    let bytes = std.bytes.Bytes.new()
+    // Ctrl+U first, so a half-typed line does not become part of the command.
+    bytes.push_byte(21)
+    bytes.push_str(command)
+    bytes.push_byte(13)
+    bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
+}
+
+/// Opens a tab in `cwd` and types `command` into its login shell, so shell aliases apply and the
+/// tab stays usable after the agent exits.
+priv fn ag_open_tab(mut app: BtApp, win_id: u64, cwd: str, command: str, agent: Option<SsAgent>, id: str, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let before = app.wins[wi].model.panes.len()
+    bt_exec_new_tab_in(mut app, win_id, cwd, mux, now_ns)
+    let .Some(wi2) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.wins[wi2].model.panes.len() != before + 1 { return }
+    app.wins[wi2].model.panes[before].agent = agent
+    app.wins[wi2].model.panes[before].conv_id = id.clone()
+    app.wins[wi2].model.panes[before].check_ns = now_ns.saturating_add(AG_START_NS)
+    let mux_id = app.wins[wi2].model.panes[before].mux_id
+    ag_type(mut app, mux_id, command, mux)
+}
+
+priv fn ag_pane_of_conv(m: BtWinModel, id: str) -> Option<PaneId> {
+    if id.is_empty() { return .None }
+    for i in 0..m.panes.len() { if m.panes[i].conv_id == id { return .Some(m.panes[i].id) } }
+    for i in 0..m.dormant.len() { if m.dormant[i].conv_id == id { return .Some(m.dormant[i].pane) } }
+    .None
+}
+
+priv fn ag_fill_launcher(mut m: BtWinModel, km: BtKeymap, home: str, cwd: str, query: str) needs { std.sys.Env, std.sys.Fs } {
+    let path: str = match std.sys.Env.var_non_empty("PATH") { .Some(p) => p, .None => "" }
+    let here = if cwd.is_empty() { home.clone() } else { cwd.clone() }
+    let tools = ag_installed(home, path)
+    let folders = ag_recent_folders(m)
+    let in_repo = !ag_repo(here).name.is_empty()
+    let commands = km_palette_entries_for(m.platform, km)
+    m.palette_entries = ag_launcher_entries(m, tools.view_of(), here, folders.view_of(), in_repo, commands.view_of())
+    m.palette_filtered = km_filter_palette(m.palette_entries.view_of(), query)
+    m.convs = Vec.new<SsConv>()
+    m.overlay = BtOverlay.Palette { query: query.clone(), selected: 0 }
+}
+
+priv fn ag_open_launcher(mut app: BtApp, win_id: u64, now_ns: u64) needs { ui.WindowHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    app.wins[wi].model.dirty = true
+    if app.wins[wi].model.launcher && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) {
+        app.wins[wi].model.overlay = BtOverlay.None
+        return
+    }
+    bt_clear_pending_clipboard_if_overlay(mut app, wi)
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    app.wins[wi].model.sb_now_s = bt_wall_s()
+    if ss_index_path() is .Some(path) {
+        app.wins[wi].model.sb_stamp = ss_index_stamp(path)
+        app.wins[wi].model.convs = ss_load_index(path)
+    }
+    let first_index = app.wins[wi].model.convs.len() == 0
+    let started = bt_start_index()
+    app.wins[wi].model.sb_indexing = first_index && started
+    app.wins[wi].index_started_ns = now_ns
+    app.wins[wi].model.launcher = true
+    let cwd = bt_focused_cwd(app, win_id)
+    ag_fill_launcher(mut app.wins[wi].model, app.keymap, app.home, cwd, "")
+}
+
+/// Runs a launcher row. Returns false for plain commands, which the palette handles itself.
+priv fn ag_pick(mut app: BtApp, win_id: u64, row: u64, mux: view BtMux, now_ns: u64) -> bool needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if row >= app.wins[wi].model.palette_filtered.len() { return false }
+    let ei = app.wins[wi].model.palette_filtered[row]
+    if ei >= app.wins[wi].model.palette_entries.len() { return false }
+    let pick = app.wins[wi].model.palette_entries[ei].pick
+    if pick == .Action { return false }
+    let id = app.wins[wi].model.palette_entries[ei].id.clone()
+    let cwd = app.wins[wi].model.palette_entries[ei].cwd.clone()
+    app.wins[wi].model.overlay = BtOverlay.None
+    app.wins[wi].model.dirty = true
+    match pick {
+        .Action => {}
+        .Tab(raw) => {
+            if bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) is .Some(ti) {
+                bt_handle_msg(mut app, win_id, BtMsg.SelectTab(ti), mux, now_ns)
+            }
+        }
+        .Conv(agent) => bt_open_conv(mut app, win_id, agent, id, cwd, mux, now_ns),
+        .Agent { tool, worktree } => {
+            let name = AG_TOOLS[tool].0
+            let agent = ss_parse_agent(name)
+            let command = name.clone()
+            let new_id = ""
+            if agent == .Some(.Claude) {
+                command = "claude${if worktree { " --worktree" } else { "" }}${ag_claude_flags()}"
+            } else if agent is .Some(_) && ag_new_id() is .Some(fresh) {
+                command = "${name} --session-id ${fresh}"
+                new_id = fresh
+            }
+            ag_open_tab(mut app, win_id, cwd, command, agent, new_id, mux, now_ns)
+        }
+    }
+    true
+}
+
+priv fn ag_go_to_waiting(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if ag_next_waiting(app.wins[wi].model) is .Some(i) {
+        if ly_select_tab(mut app.wins[wi].model.ws, i) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) }
+    } else {
+        bt_set_toast(mut app, win_id, "Nothing is waiting for you", now_ns)
+    }
+}
+
+/// Stops the agent of a tab and keeps the tab. Returns why it did not, or an empty string.
+priv fn ag_stop(mut p: BtPaneEntry, home: str, procs: [AgProc], label: str, active: bool, now_ns: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    match sb_title_state(p.title).0 {
+        .Working => return "The agent is still working",
+        _ => {}
+    }
+    if p.blocked { return "The agent waits for your answer" }
+    ag_identify(mut p, home, procs)
+    let .Some(agent) = p.agent else { return "No resumable agent in this tab" }
+    if p.agent_pid == 0 || p.conv_id.is_empty() { return "No resumable agent in this tab" }
+    // The id may be old, so the process must still be the foreground job of this shell.
+    if ag_foreground(procs, p.shell_pid) != .Some(p.agent_pid) { return "No resumable agent in this tab" }
+    if !ag_is_saved(home, agent, p.conv_id) { return "Nothing to resume yet" }
+    if ag_has_shell_child(procs, p.agent_pid) { return "The agent still runs a command" }
+    if !ag_signal(p.agent_pid, "-TERM") { return "The agent could not be stopped" }
+    p.kept_title = sb_title_state(label).1
+    p.agent_pid = 0
+    p.check_ns = 0
+    p.rest = .Asleep { left: !active, since_ns: now_ns }
+    ""
+}
+
+/// Puts the agent of a tab to sleep, or wakes it when it already sleeps in front of the user.
+priv fn ag_sleep_tab(mut app: BtApp, win_id: u64, tab: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if tab >= app.wins[wi].model.ws.tabs.len() { return }
+    let active = tab == app.wins[wi].model.ws.active
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), app.wins[wi].model.ws.tabs[tab].focused) else { return }
+    if app.wins[wi].model.panes[pi].rest is .Asleep { .. } {
+        if active { ag_wake_active(mut app, win_id, true, mux, now_ns) }
+        return
+    }
+    let label = bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[tab], tab)
+    let procs = ag_processes()
+    let refused = ag_stop(mut app.wins[wi].model.panes[pi], app.home, procs.view_of(), label, active, now_ns)
+    app.wins[wi].model.dirty = true
+    if !refused.is_empty() {
+        bt_set_toast(mut app, win_id, refused, now_ns)
+    } else if active {
+        bt_set_toast(mut app, win_id, "Asleep. Click the tab to resume", now_ns)
+    }
+}
+
+/// Resumes the sleeping agent of the active tab. `force` also wakes one put to sleep in place.
+priv fn ag_wake_active(mut app: BtApp, win_id: u64, force: bool, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pane) = ly_active_pane(app.wins[wi].model.ws) else { return }
+    let fresh = false
+    if ag_find_dormant(app.wins[wi].model, pane) is .Some(di) {
+        let .Some(d) = app.wins[wi].model.dormant.try_remove(di) else { return }
+        let bounds: ui.Rect = bt_ws_bounds(app.wins[wi].model)
+        let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+        if bt_spawn_pane(mut app, win_id, pane, metrics.grid_for(bounds.w, bounds.h), d.cwd, "", true, mux, now_ns) is .Err(msg) {
+            std.Log.log(.Warn, "bterm", msg, [])
+            bt_close_pane_force(mut app, win_id, pane, mux, now_ns)
+            bt_set_toast(mut app, win_id, "Failed to start shell", now_ns)
+            return
+        }
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) {
+            ag_lay_down(mut app.wins[wi].model.panes[pi], d.agent, d.conv_id, d.title)
+        }
+        fresh = true
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+    let .Asleep { left, .. } = app.wins[wi].model.panes[pi].rest else { return }
+    if !left && !force { return }
+    let id = app.wins[wi].model.panes[pi].conv_id.clone()
+    let .Some(agent) = app.wins[wi].model.panes[pi].agent else { return }
+    let .Some(command) = ag_resume_command(agent, id) else { return }
+    if !fresh {
+        // The shell may be starting up, or the user may have started something else in it.
+        let procs = ag_processes()
+        if ag_foreground(procs.view_of(), app.wins[wi].model.panes[pi].shell_pid) is .Some(_) { return }
+    }
+    if agent is .Claude && ag_running_elsewhere(app.home, id) is .Some(pid) {
+        app.wins[wi].model.panes[pi].rest = .Asleep { left: false, since_ns: 0 }
+        bt_set_toast(mut app, win_id, "Already running in another terminal (pid ${pid})", now_ns)
+        return
+    }
+    app.wins[wi].model.panes[pi].rest = .Awake
+    app.wins[wi].model.panes[pi].check_ns = now_ns.saturating_add(AG_START_NS)
+    app.wins[wi].model.dirty = true
+    ag_type(mut app, app.wins[wi].model.panes[pi].mux_id, command, mux)
+}
+
+/// Marks a pane whose shell just started as the sleeping place of a conversation.
+priv fn ag_lay_down(mut p: BtPaneEntry, agent: Option<SsAgent>, id: str, title: str) {
+    if agent is .None { return }
+    p.agent = agent
+    p.conv_id = id.clone()
+    p.kept_title = title.clone()
+    p.rest = .Asleep { left: true, since_ns: 0 }
+}
+
+priv fn ag_step_minutes(cur: u64, dir: i32) -> u64 {
+    let steps: [u64; 6] = [0, 15, 30, 60, 120, 240]
+    if dir > 0 {
+        for s in steps { if s > cur { return s } }
+        return steps[steps.len() - 1]
+    }
+    let out: u64 = 0
+    for s in steps { if s < cur { out = s } }
+    out
+}
+
+/// Runs twice a second. Without a pending check it only compares a few fields.
+priv fn ag_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let limit_ns = app.cfg.sleep_after_minutes * 60000000000
+    let procs: Option<Vec<AgProc>> = .None
+    let win_ids: Vec<u64> = []
+    for wi in 0..app.wins.len() {
+        win_ids.push(app.wins[wi].model.win_id)
+        ag_drop_closed(mut app.wins[wi].model)
+        if ly_is_empty(app.wins[wi].model.ws) { continue }
+        let raw = ly_tab_raw(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active].id)
+        let switched = raw != app.wins[wi].seen_tab
+        if switched {
+            app.wins[wi].seen_tab = raw
+            app.wins[wi].seen_tab_ns = now_ns
+        }
+        for pi in 0..app.wins[wi].model.panes.len() {
+            let in_front = bt_pane_in_active_tab(app.wins[wi].model.ws, app.wins[wi].model.panes[pi].id)
+            if in_front {
+                app.wins[wi].model.panes[pi].quiet_ns = now_ns
+                if switched { app.wins[wi].model.panes[pi].repo_stale = true }
+            } else if app.wins[wi].model.panes[pi].rest is .Asleep { left: false, since_ns } {
+                app.wins[wi].model.panes[pi].rest = .Asleep { left: true, since_ns }
+            }
+            if app.wins[wi].model.panes[pi].repo_stale {
+                app.wins[wi].model.panes[pi].repo_stale = false
+                let repo = ag_repo(app.wins[wi].model.panes[pi].cwd)
+                if repo != app.wins[wi].model.panes[pi].repo {
+                    app.wins[wi].model.panes[pi].repo = move repo
+                    app.wins[wi].model.dirty = true
+                }
+            }
+            let check_ns = app.wins[wi].model.panes[pi].check_ns
+            let check = check_ns != 0 && now_ns >= check_ns
+            let doze = limit_ns > 0 && !in_front && app.wins[wi].model.panes[pi].rest == .Awake
+                && sb_pane_state(app.wins[wi].model.panes[pi]) == .Idle
+                && now_ns.saturating_sub(app.wins[wi].model.panes[pi].quiet_ns) >= limit_ns
+            if !check && !doze { continue }
+            let known = app.wins[wi].model.panes[pi].agent_pid > 0 && sb_title_state(app.wins[wi].model.panes[pi].title).0 != .None
+            if (procs is .None) && (doze || !known) { procs = .Some(ag_processes()) }
+            let list: [AgProc] = match procs { .Some(p) => p.view_of(), .None => [] }
+            if check {
+                app.wins[wi].model.panes[pi].check_ns = 0
+                ag_identify(mut app.wins[wi].model.panes[pi], app.home, list)
+                if app.wins[wi].model.panes[pi].rest == .Awake { app.wins[wi].model.panes[pi].kept_title = "" }
+                app.wins[wi].model.dirty = true
+            }
+            if doze {
+                if ly_find_pane(app.wins[wi].model.ws, app.wins[wi].model.panes[pi].id) is .Some(loc) {
+                    let label = bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[loc.tab_idx], loc.tab_idx)
+                    let _ = ag_stop(mut app.wins[wi].model.panes[pi], app.home, list, label, false, now_ns)
+                    // One that cannot sleep now is asked again after another idle period.
+                    app.wins[wi].model.panes[pi].quiet_ns = now_ns
+                    app.wins[wi].model.dirty = true
+                }
+            }
+        }
+    }
+    for win_id in win_ids {
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { continue }
+        // Passing over a tab with the keyboard does not start its agent.
+        let shown_ns = now_ns.saturating_sub(app.wins[wi].seen_tab_ns)
+        if shown_ns >= AG_WAKE_NS && shown_ns < AG_WAKE_GIVE_UP_NS { ag_wake_active(mut app, win_id, false, mux, now_ns) }
+    }
+    ag_save_tabs(mut app)
+}
+
+priv fn ag_drop_closed(mut m: BtWinModel) {
+    let i: u64 = 0
+    while i < m.dormant.len() {
+        if ly_find_pane(m.ws, m.dormant[i].pane) is .None { let _ = m.dormant.try_remove(i) } else { i += 1 }
+    }
+}
+
+priv fn ag_tabs_path(config_path: str) -> str {
+    "${ag_parent(config_path)}/tabs.tsv"
+}
+
+priv fn ag_load_tabs(config_path: str) -> Vec<AgSavedTab> needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_regular_bounded(ag_tabs_path(config_path), 1048576)?.into_str_lossy() } catch { _ => "" }
+    ag_parse_tabs(text)
+}
+
+/// Writes the tab list when it changed. An app without tabs keeps the last list, so quitting by
+/// closing the window still brings the tabs back.
+priv fn ag_save_tabs(mut app: BtApp) needs { std.sys.Fs } {
+    if !app.keeps_tabs || !app.cfg.restore_tabs { return }
+    let out = std.bytes.Bytes.new()
+    for wi in 0..app.wins.len() {
+        if app.wins[wi].model.is_quick { continue }
+        let front = app.wins[wi].model.win_id == app.focused_win_id
+        ag_snapshot(app.wins[wi].model, mut out, front)
+    }
+    let text = out.into_str_lossy()
+    if text.is_empty() || text == app.saved_tabs { return }
+    app.saved_tabs = text.clone()
+    let path = ag_tabs_path(app.cfg_store.path)
+    let _ = try {
+        std.sys.Fs.make_dir_all(ag_parent(path))?
+        let f = std.sys.AtomicFile.create(path, 0o600)?
+        let written = try { f.write_all(std.bytes.of_str(text).view_of())?; true } catch { _ => false }
+        if written { std.sys.AtomicFile.commit(move f)? } else { std.sys.AtomicFile.abort(move f) }
+        true
+    } catch { _ => false }
+}
+
+priv fn ag_front_tab(tabs: [AgSavedTab]) -> u64 {
+    for i in 0..tabs.len() { if tabs[i].active { return i } }
+    0
+}
+
+/// Rebuilds the saved tabs around the one pane `m` was opened with, which becomes the front tab.
+priv fn ag_restore(mut m: BtWinModel, tabs: [AgSavedTab], front: u64) {
+    if tabs.len() == 0 || m.panes.len() == 0 { return }
+    ag_lay_down(mut m.panes[0], tabs[front].agent, tabs[front].conv_id, tabs[front].title)
+    for i in 0..tabs.len() {
+        if i == front { continue }
+        let .Some(pane) = ly_new_tab(mut m.ws) else { break }
+        m.dormant.push(AgDormant { pane, agent: tabs[i].agent, conv_id: tabs[i].conv_id.clone(), cwd: tabs[i].cwd.clone(), title: tabs[i].title.clone() })
+    }
+    let _ = ly_move_tab(mut m.ws, 0, front)
+    let _ = ly_select_tab(mut m.ws, front)
+    m.dirty = true
+}

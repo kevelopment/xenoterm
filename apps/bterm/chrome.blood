@@ -201,6 +201,10 @@ priv enum BtMsg {
     ToggleCopyOnSelect,
     SetClipboardWrite(BtClipboardPolicy),
     ToggleConfirmClose,
+    ToggleRestoreTabs,
+    StepSleepAfter(i32),
+    SleepTab(u64),
+    NextWaiting,
     ToggleBellVisual,
     ToggleBellHaptic,
     PickFontPreset(u64),
@@ -232,8 +236,23 @@ priv struct BtPaneEntry {
     is_remote: bool,
     notif_buf: Vec<DmNotifPending>,
     a11y_tracker: DmA11yTracker,
-    /// Saved conversation this pane was opened for.
+    /// Agent and conversation this pane was opened for or was found running.
+    priv agent: Option<SsAgent> = .None,
     priv conv_id: str = "",
+    /// The shell, and the agent under it once known.
+    priv shell_pid: u64 = 0,
+    priv agent_pid: u64 = 0,
+    /// When to look the agent up next, 0 for not at all.
+    priv check_ns: u64 = 0,
+    /// Last time the agent worked or the user looked at it.
+    priv quiet_ns: u64 = 0,
+    /// The agent asked something and waits for the answer.
+    priv blocked: bool = false,
+    priv rest: AgRest = .Awake,
+    /// Title shown while the agent sleeps or starts again.
+    priv kept_title: str = "",
+    priv repo: AgRepo = AgRepo { name: "", branch: "" },
+    priv repo_stale: bool = true,
     priv progress: Option<PaneProgress> = .None,
     priv pointer_cursor: Option<ui.PointerCursor> = .None,
 }
@@ -271,7 +290,11 @@ priv struct BtWinModel {
     /// First tab row drawn, and the active tab, tab count and row capacity it was chosen for.
     priv sb_top: u64 = 0,
     priv sb_seen: Option<(u64, u64, u64)> = .None,
-    /// Saved conversations, held only while the search is open.
+    /// Tabs from the last run that have no shell yet.
+    priv dormant: Vec<AgDormant> = [],
+    /// The open palette is the launcher.
+    priv launcher: bool = false,
+    /// Saved conversations, held only while the search or the launcher is open.
     priv convs: Vec<SsConv> = [],
     priv sb_hits: Vec<SbHit> = [],
     priv sb_stamp: i64 = 0,
@@ -503,8 +526,12 @@ priv fn bt_tab_label(m: BtWinModel, tab: LyTab, idx: u64) -> str {
         let custom = ch_sanitize_title(t)
         if !custom.is_empty() { return ch_truncate_utf8(custom, CH_TAB_LABEL_CHARS) }
     }
+    if ag_find_dormant(m, tab.focused) is .Some(di) {
+        let title = ch_sanitize_title(if m.dormant[di].title.is_empty() { bt_short_cwd(m.dormant[di].cwd, m.home) } else { m.dormant[di].title })
+        if !title.is_empty() { return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS) }
+    }
     if bt_find_pane_idx(m.panes.view_of(), tab.focused) is .Some(pi) {
-        let title = ch_sanitize_title(m.panes[pi].title)
+        let title = ch_sanitize_title(if m.panes[pi].kept_title.is_empty() { m.panes[pi].title } else { m.panes[pi].kept_title })
         if !title.is_empty() && title != dm_DEFAULT_TITLE {
             return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
         }
@@ -1848,6 +1875,9 @@ priv fn ch_command_symbol(action: BtAction) -> str {
         .ToggleQuickTerminal => "terminal",
         .ToggleSidebar => "sidebar.left",
         .SearchConversations => "magnifyingglass",
+        .OpenLauncher => "sparkle.magnifyingglass",
+        .NextWaiting => "bell",
+        .SleepTab => "moon",
         .QuitApp => "power",
         .OpenSettings => "gearshape",
         .ReloadConfig => "arrow.clockwise",
@@ -1859,6 +1889,15 @@ priv fn ch_command_symbol(action: BtAction) -> str {
         .FontDecrease => "textformat.size.smaller",
         .FontReset => "textformat.size",
         .Unbound | .OpenPalette | .SendText(_) => "command",
+    }
+}
+
+priv fn ch_pick_symbol(entry: BtPaletteEntry) -> str {
+    match entry.pick {
+        .Action => ch_command_symbol(entry.action),
+        .Agent { worktree, .. } => if worktree { "arrow.triangle.branch" } else { "plus.bubble" },
+        .Tab(_) => "terminal",
+        .Conv(_) => "clock.arrow.circlepath",
     }
 }
 
@@ -2032,10 +2071,13 @@ priv fn ch_palette_row(
         } else {
             v.row("lead", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center }) { mut v =>
                 v.decorative()
-                ch_symbol(mut v, ch_command_symbol(entry.action), 18.0, 13.5, if selected { ch_ink(pal) } else { ch_muted(pal) })
+                ch_symbol(mut v, ch_pick_symbol(entry), 18.0, 13.5, if selected { ch_ink(pal) } else { ch_muted(pal) })
             }
             v.text_box("title", entry.title, .Fill, .Hug, title_style)
-            if names_category {
+            if !entry.detail.is_empty() && width >= 360.0 {
+                v.text("detail", ch_truncate_utf8(entry.detail, 40), ch_text_style(mut v, meta_ink, 11.0, ui.FACE_REGULAR))
+            }
+            if names_category && entry.pick != .Conv(.Claude) && entry.pick != .Conv(.Omp) && entry.pick != .Conv(.Pi) {
                 v.text("cat", entry.category, ch_text_style(mut v, meta_ink, 11.0, ui.FACE_REGULAR))
             }
             let shortcut_width: f32 = if m.platform is .MacOs { 310.0 } else { 380.0 }
@@ -2048,7 +2090,7 @@ priv fn ch_palette_row(
     }
 }
 
-priv fn ch_palette_search(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, card_w: f32) {
+priv fn ch_palette_search(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, placeholder: str, card_w: f32) {
     v.row("search", ui.Box {
         h: .Fixed { pt: PALETTE_SEARCH_HEIGHT_PT }, align: .Center, gap: 10.0, pad: ui.Insets.xy(18.0, 0.0),
     }) { mut v =>
@@ -2067,7 +2109,7 @@ priv fn ch_palette_search(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, car
             if query.is_empty() {
                 v.rect("caret", caret)
                 v.decorative()
-                v.text("placeholder", "Search commands and themes",
+                v.text("placeholder", placeholder,
                     ch_text_style(mut v, ch_muted(pal), 16.0, ui.FACE_REGULAR))
             } else {
                 let cells = (std.f32.max(9.5, card_w - 116.0) / 9.5).to_u64()
@@ -2136,7 +2178,11 @@ priv fn bt_draw_palette(
     let chrome_h = if show_footer { PALETTE_CHROME_HEIGHT_PT } else { PALETTE_BASE_CHROME_PT }
     let total_hits: u64 = m.palette_filtered.len()
     let shown_count: u64 = if total_hits > CH_PALETTE_MAX_ROWS { CH_PALETTE_MAX_ROWS } else { total_hits }
-    let count_label = ch_fmt_palette_count(shown_count, total_hits)
+    let count_label = if m.launcher && shown_count == total_hits {
+        if total_hits == 1 { "1 result" } else { "${total_hits} results" }
+    } else {
+        ch_fmt_palette_count(shown_count, total_hits)
+    }
     let room = std.f32.max(PALETTE_ROW_HEIGHT_PT, card_max_h - chrome_h - 2.0 * PALETTE_LIST_PADDING_PT)
     let entries: [BtPaletteEntry] = m.palette_entries.view_of()
     let filtered: [u64] = m.palette_filtered.view_of()
@@ -2157,8 +2203,9 @@ priv fn bt_draw_palette(
             v.col("shadow", ch_shadow_box(mut v, pal, card_w, .Hug)) { mut v =>
                 v.col("card", ui.Box { style: ch_sheet_style(mut v, pal) }) { mut v =>
                     v.describe_dialog()
-                    v.describe_label("Command Palette, ${count_label}")
-                    ch_palette_search(mut v, pal, query, card_w)
+                    v.describe_label("${if m.launcher { "Launcher" } else { "Command Palette" }}, ${count_label}")
+                    ch_palette_search(mut v, pal, query,
+                        if m.launcher { "Start an agent, resume or switch" } else { "Search commands and themes" }, card_w)
                     ch_hairline_h(mut v, "search_line", pal, 0.14)
                     v.col("pal_list", ui.Box {
                         h: .Fixed { pt: list_h }, pad: ui.Insets.all(PALETTE_LIST_PADDING_PT),
@@ -2988,6 +3035,13 @@ priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, width: f32, mut v: u
         v.col("rows", ch_group_box(mut v, pal)) { mut v =>
             ch_settings_toggle(mut v, "confirm_close", pal, "Confirm before closing active sessions",
                 m.cfg.confirm_close, .ToggleConfirmClose)
+            ch_inset_divider(mut v, "before_restore", pal)
+            ch_settings_toggle(mut v, "restore_tabs", pal, "Reopen tabs after a restart",
+                m.cfg.restore_tabs, .ToggleRestoreTabs)
+            ch_inset_divider(mut v, "before_sleep", pal)
+            ch_settings_stepper(mut v, "sleep_after", pal, "Put idle agents to sleep",
+                if m.cfg.sleep_after_minutes == 0 { "Never" } else { "After ${m.cfg.sleep_after_minutes} min" },
+                .StepSleepAfter(-1), .StepSleepAfter(1))
         }
     }
     v.col("bell", ui.Box.col(6.0)) { mut v =>

@@ -70,6 +70,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | `inspector.blood` | `bt_insp_` | Pure Terminal Inspector snapshot model and overlay drawer (pending wiring into `main.blood`) |
 | `worker.blood` | `dm_` / `bt_` | Single-pane threaded PTY worker (`dm_local_worker`) and multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
 | `sidebar.blood` | `sb_` | Vertical tab list, conversation search, and notification badges |
+| `agents.blood` | `ag_` | Launcher entries, agent status, sleep and resume, saved tabs, and repository lookup |
 | `sessions.blood` | `ss_` | Conversation index for Claude Code, omp, and pi |
 | `main.blood` | `dm_` / `bt_` | `bterm.main` entry point, multi-window/tab/split app host (`bt_run_app`), and single-pane host (`dm_run_single`) |
 
@@ -94,6 +95,19 @@ blood build --dev bterm.main -o /tmp/bterm
   saved Claude Code, omp and pi conversations by title, folder and the start of each typed prompt;
   Enter reopens one in a new tab. `xeno --index-sessions` refreshes the index in
   `~/Library/Caches/xenoterm/sessions.tsv` (`~/.cache/xenoterm` elsewhere) and never changes transcripts.
+- **Agents:** `Cmd+K` (`Ctrl+Shift+K` elsewhere) opens the launcher: start an installed agent in the
+  current or a recent folder, start Claude Code in a new worktree, resume a conversation, or switch
+  tabs. Clear Scrollback is on `Cmd+Shift+K` (`Ctrl+Alt+Shift+K`). A tab whose agent asks something
+  shows "Needs you", and `Cmd+J` (`Ctrl+Shift+J`) goes to the next one. Claude Code reports questions
+  through a hook that Xenoterm passes with `--settings` when it starts the session; your own settings
+  are not changed. Sessions you start by hand, omp and pi only report working and idle.
+- **Sleep & restore:** `Cmd+Shift+S` (`Ctrl+Shift+S`) stops an idle Claude Code, omp or pi session and
+  keeps its tab; opening the tab resumes it. Text typed but not sent is lost. An agent that works, waits
+  for an answer or still runs a command is left alone. Set `sleep_after_minutes` above 0
+  to put idle background tabs to sleep automatically. `restore_tabs = true` reopens the tabs of the last run from `tabs.tsv`
+  next to the config file, with agents asleep until their tab is opened; splits are not restored.
+- **Appearance:** `appearance = "light" | "dark" | "system"` picks which half of
+  `theme = "light:<name>,dark:<name>"` is used. `system` follows macOS and counts as dark elsewhere.
 - **Configuration & hot-reload:** by default `bterm` loads and saves its TOML config at
   `$XDG_CONFIG_HOME/xenoterm/config.toml` or `~/.config/xenoterm/config.toml` (`%APPDATA%\xenoterm\config.toml`
   on Windows), or the path passed to `--config`. Interactive edits in Settings persist via

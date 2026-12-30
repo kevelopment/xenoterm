@@ -27,6 +27,7 @@ test "agent status marks are split from titles and ordinary titles stay whole" {
         ("π ⠙ HOME: Add scene", SbState.Working, "HOME: Add scene"),
         ("π > HOME: Add scene", SbState.Idle, "HOME: Add scene"),
         ("π - repo", SbState.Idle, "repo"),
+        ("π: repo", SbState.Idle, "repo"),
         ("> not an agent", SbState.None, "> not an agent"),
         ("πlain", SbState.None, "πlain"),
         ("zsh", SbState.None, "zsh"),
@@ -206,7 +207,7 @@ test "the sidebar runs the full window height and the glass style leaves the ter
     assert bt_tab_style(m.cfg) == .Glass && sb_is_glass(m.cfg, .MacOs) && !sb_is_glass(m.cfg, .Other)
     let (scene, shell) = open_scene(m, 256, .Dark)
     defer scene.close()
-    assert fill_alpha_at(shell, ui.Rect.new(0.0, 0.0, 240.0, m.win_h)) == SB_GLASS_ALPHA
+    assert std.f32.abs(fill_alpha_at(shell, ui.Rect.new(0.0, 0.0, 240.0, m.win_h)) - SB_GLASS_ALPHA) < 0.005
     assert fill_alpha_at(shell, ui.Rect.new(240.0, 0.0, m.win_w - 240.0, bt_chrome_bar_height(m))) == 1.0
     assert fill_alpha_at(shell, ui.Rect.new(0.0, 0.0, m.win_w, m.win_h)) == 0.0
     m.cfg.vertical_tabs = false

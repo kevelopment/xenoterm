@@ -63,6 +63,10 @@ priv struct BtConfig {
     /// Lets the desktop show through the sidebar as native glass (macOS). The terminal stays opaque.
     priv sidebar_glass: bool = true,
     priv sidebar_width: f32 = 240.0,
+    /// Reopens the tabs of the last run. Agents in them stay asleep until their tab is opened.
+    priv restore_tabs: bool = true,
+    /// Minutes an agent may sit idle in the background before it is put to sleep, 0 for never.
+    priv sleep_after_minutes: u64 = 0,
     priv keys: Vec<BtKeybind> = [],
 }
 
@@ -316,6 +320,12 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "sidebar_width" => if cfg_parse_toml_f32(val, key, 160.0, 480.0, mut warnings) is .Some(v) {
             cfg.sidebar_width = v
+        },
+        "restore_tabs" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.restore_tabs = v
+        },
+        "sleep_after_minutes" => if cfg_parse_toml_f32(val, key, 0.0, 10080.0, mut warnings) is .Some(v) {
+            cfg.sleep_after_minutes = v.to_u64()
         },
         "quick_terminal_hotkey" => match val {
             .Str(v) => cfg.quick_terminal_hotkey = v.clone(),
@@ -929,6 +939,8 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         vertical_tabs,
         sidebar_glass,
         sidebar_width,
+        restore_tabs,
+        sleep_after_minutes,
         keys,
     } = cfg
     let BtConfig {
@@ -957,6 +969,8 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         vertical_tabs: d_vertical_tabs,
         sidebar_glass: d_sidebar_glass,
         sidebar_width: d_sidebar_width,
+        restore_tabs: d_restore_tabs,
+        sleep_after_minutes: d_sleep_after_minutes,
         keys: d_keys,
     } = defaults
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if include_defaults { 512u64 } else { 128u64 })
@@ -1039,6 +1053,12 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || !cfg_f32_eq(sidebar_width, d_sidebar_width) {
         cfg_push_kv_f32(mut out, "sidebar_width", sidebar_width)
+    }
+    if include_defaults || restore_tabs != d_restore_tabs {
+        cfg_push_kv_bool(mut out, "restore_tabs", restore_tabs)
+    }
+    if include_defaults || sleep_after_minutes != d_sleep_after_minutes {
+        cfg_push_kv_u64(mut out, "sleep_after_minutes", sleep_after_minutes)
     }
     if include_defaults {
         if keys.len() > 0u64 {

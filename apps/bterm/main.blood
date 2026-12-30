@@ -2033,6 +2033,9 @@ priv struct BtWin {
     priv sidebar_drag: bool = false,
     priv sidebar_wheel: f32 = 0.0,
     priv index_started_ns: u64 = 0,
+    /// The active tab and since when it is active, as the periodic check last saw it.
+    priv seen_tab: u64 = 0,
+    priv seen_tab_ns: u64 = 0,
     bar_press_active: bool = false,
     priv chrome_buttons_down: u8 = 0u8,
     pane_buttons_down: u8 = 0u8,
@@ -2086,6 +2089,9 @@ priv struct BtApp {
     quit_prompted_this_tick: bool = false,
     quitting: bool = false,
     priv dock_badge: u64 = 0,
+    /// Whether this run saves its tabs, and what it saved last.
+    priv keeps_tabs: bool = false,
+    priv saved_tabs: str = "",
     inline_locals: Vec<BtInlineLocal>,
     ev_buf: buf<ui.engine.HostEvent>,
     rx_buf: std.bytes.Bytes,
@@ -2830,6 +2836,10 @@ priv fn bt_refresh_palette_entries_win(
     platform: ui.terminal.HostPlatform,
     km: BtKeymap,
 ) {
+    if win.model.launcher {
+        win.model.launcher = false
+        win.model.overlay = BtOverlay.None
+    }
     win.model.palette_entries = km_palette_entries_for(platform, km)
     let query: str = match win.model.overlay {
         .Palette { query: q, .. } => q.clone(),
@@ -3279,7 +3289,9 @@ priv fn bt_dispatch_pane_actions(
                 dm_open_link(target, !is_remote)
             }
             .OscExt(ext) => {
-                if !apply_workspace_osc_ext(mut app.wins[wi].model, pane_id, pi, ext, mut sync_cursor) {
+                if ag_is_report(ext) {
+                    if !app.wins[wi].model.panes[pi].blocked { ag_report_blocked(mut app, wi, pi, now_ns) }
+                } else if !apply_workspace_osc_ext(mut app.wins[wi].model, pane_id, pi, ext, mut sync_cursor) {
                     let posts: bool = match ext {
                         .Notification { .. } => true,
                         .KittyNotification { notification, .. } => notification.payload_type != "close",
@@ -3293,10 +3305,10 @@ priv fn bt_dispatch_pane_actions(
                 let next_title: str = dm_sanitize_title(raw_title)
                 if next_title != app.wins[wi].model.panes[pi].title {
                     // An agent that stops working has finished or needs an answer.
-                    let was_working: bool = sb_title_state(app.wins[wi].model.panes[pi].title).0 == .Working
-                    if was_working && sb_title_state(next_title).0 == .Idle {
-                        bt_alert_pane(mut app.wins[wi].model, pane_id, now_ns)
-                    }
+                    let was: SbState = sb_title_state(app.wins[wi].model.panes[pi].title).0
+                    let state: SbState = sb_title_state(next_title).0
+                    if was == .Working && state == .Idle { bt_alert_pane(mut app.wins[wi].model, pane_id, now_ns) }
+                    ag_note_title(mut app.wins[wi].model.panes[pi], was, state, now_ns)
                     app.wins[wi].model.panes[pi].title = move next_title
                     app.wins[wi].model.dirty = true
                     bt_sync_native_title(mut app.wins[wi])
@@ -3306,6 +3318,7 @@ priv fn bt_dispatch_pane_actions(
                 if bt_decode_osc7_cwd(raw_cwd, is_windows, app.local_host) is .Some(dir) {
                     if dir != app.wins[wi].model.panes[pi].cwd {
                         app.wins[wi].model.panes[pi].cwd = dir.clone()
+                        app.wins[wi].model.panes[pi].repo_stale = true
                         app.wins[wi].model.dirty = true
                         bt_sync_native_title(mut app.wins[wi])
                     }
@@ -3410,9 +3423,11 @@ priv fn bt_spawn_pane(
         }
     }
     let mux_id: u64 = 0u64
+    let shell_pid: u64 = 0
     let is_running: bool = false
     match move tr {
         .Local(local) | .LocalDraining(local) => {
+            shell_pid = local.process_id().to_u64()
             mux_id = app.next_mux_id
             app.next_mux_id += 1u64
             is_running = true
@@ -3438,6 +3453,8 @@ priv fn bt_spawn_pane(
         state: move state,
         title: dm_DEFAULT_TITLE.clone(),
         cwd: eff_cwd,
+        shell_pid,
+        quiet_ns: now_ns,
         running: is_running,
         exited_banner: false,
         exit_status: "",
@@ -4422,10 +4439,11 @@ priv fn bt_reload_config(
 }
 
 priv fn bt_open_palette(mut win: BtWin, km: BtKeymap) needs { ui.WindowHost } {
-    if win.model.overlay is BtOverlay.Palette { .. } {
+    if (win.model.overlay is BtOverlay.Palette { .. }) && !win.model.launcher {
         win.model.overlay = BtOverlay.None
     } else {
         bt_clear_win_pointer_state(mut win)
+        win.model.launcher = false
         win.model.palette_entries = km_palette_entries_for(win.model.platform, km)
         win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), "")
         win.model.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
@@ -4591,6 +4609,7 @@ priv fn bt_sync_search(mut app: BtApp, now_ns: u64) needs { std.sys.Env, std.sys
     for i in 0..app.wins.len() {
         let open: Option<(str, u64)> = match app.wins[i].model.overlay {
             .Search { query, selected } => .Some((query.clone(), selected)),
+            .Palette { query, selected } => if app.wins[i].model.launcher { .Some((query.clone(), selected)) } else { .None },
             _ => .None,
         }
         if open is .Some((query, selected)) {
@@ -4601,6 +4620,13 @@ priv fn bt_sync_search(mut app: BtApp, now_ns: u64) needs { std.sys.Env, std.sys
                 app.wins[i].model.sb_stamp = stamp
                 app.wins[i].model.convs = ss_load_index(path)
                 app.wins[i].model.sb_indexing = false
+                if app.wins[i].model.launcher {
+                    // Only the first index ever built gets here, so the list has no resumable rows yet.
+                    let cwd = bt_focused_cwd(app, app.wins[i].model.win_id)
+                    ag_fill_launcher(mut app.wins[i].model, app.keymap, app.home, cwd, query)
+                    app.wins[i].model.dirty = true
+                    continue
+                }
                 sb_refresh_hits(mut app.wins[i].model, query)
                 let n = app.wins[i].model.sb_hits.len()
                 app.wins[i].model.overlay = BtOverlay.Search { query, selected: if selected < n { selected } else { 0 } }
@@ -4614,6 +4640,11 @@ priv fn bt_sync_search(mut app: BtApp, now_ns: u64) needs { std.sys.Env, std.sys
             app.wins[i].model.sb_hits = Vec.new<SbHit>()
             app.wins[i].model.sb_indexing = false
         }
+        if app.wins[i].model.launcher && !(app.wins[i].model.overlay is BtOverlay.Palette { .. }) {
+            app.wins[i].model.launcher = false
+            app.wins[i].model.palette_entries = km_palette_entries_for(app.platform, app.keymap)
+            app.wins[i].model.palette_filtered = Vec.new<u64>()
+        }
     }
 }
 
@@ -4626,9 +4657,7 @@ priv fn bt_toggle_sidebar(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: 
 /// Shows the tab a conversation was opened in, in any window. Returns whether there is one.
 priv fn bt_show_open_conv(mut app: BtApp, id: str, mux: view BtMux, now_ns: u64) -> bool needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
     for wi in 0..app.wins.len() {
-        for pi in 0..app.wins[wi].model.panes.len() {
-            if app.wins[wi].model.panes[pi].conv_id != id { continue }
-            let pid = app.wins[wi].model.panes[pi].id
+        if ag_pane_of_conv(app.wins[wi].model, id) is .Some(pid) {
             let win_id = app.wins[wi].model.win_id
             if ly_focus_pane(mut app.wins[wi].model.ws, pid) {
                 app.wins[wi].sh.set_visible(true)
@@ -4643,19 +4672,13 @@ priv fn bt_show_open_conv(mut app: BtApp, id: str, mux: view BtMux, now_ns: u64)
 /// Reopens a saved conversation in a new tab: a login shell in its folder with the resume command
 /// typed in, so shell aliases apply and the tab stays usable after the agent exits.
 priv fn bt_open_conv(mut app: BtApp, win_id: u64, agent: SsAgent, id: str, cwd: str, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    let .Some(command) = ss_resume_command(agent, id) else { return }
+    let .Some(command) = ag_resume_command(agent, id) else { return }
     if bt_show_open_conv(mut app, id, mux, now_ns) { return }
     if agent is .Claude {
         // Two processes on one transcript would overwrite each other's turns.
-        if ss_claude_pid(app.home, id) is .Some(pid) {
-            let alive = try {
-                let _ = std.sys.Process.run(std.sys.Command { args: ["-0", "${pid}"], ..std.sys.command("/bin/kill") })?
-                true
-            } catch { _ => false }
-            if alive {
-                bt_set_toast(mut app, win_id, "Already running in another terminal (pid ${pid})", now_ns)
-                return
-            }
+        if ag_running_elsewhere(app.home, id) is .Some(pid) {
+            bt_set_toast(mut app, win_id, "Already running in another terminal (pid ${pid})", now_ns)
+            return
         }
     }
     let there = try { std.sys.Fs.exists(cwd)? } catch { _ => false }
@@ -4663,17 +4686,7 @@ priv fn bt_open_conv(mut app: BtApp, win_id: u64, agent: SsAgent, id: str, cwd: 
         bt_set_toast(mut app, win_id, "Its folder no longer exists: ${cwd}", now_ns)
         return
     }
-    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let before = app.wins[wi].model.panes.len()
-    bt_exec_new_tab_in(mut app, win_id, cwd, mux, now_ns)
-    let .Some(wi2) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    if app.wins[wi2].model.panes.len() != before + 1 { return }
-    app.wins[wi2].model.panes[before].conv_id = id.clone()
-    let mux_id = app.wins[wi2].model.panes[before].mux_id
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_str(command)
-    bytes.push_byte(13)
-    bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
+    ag_open_tab(mut app, win_id, cwd, command, .Some(agent), id, mux, now_ns)
 }
 
 priv fn bt_pick_hit(mut app: BtApp, win_id: u64, row: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
@@ -4982,6 +4995,14 @@ priv fn bt_exec_action(
         .ToggleQuickTerminal => bt_toggle_quick_terminal(mut app, mux, now_ns),
         .ToggleSidebar => bt_toggle_sidebar(mut app, win_id, mux, now_ns),
         .SearchConversations => bt_toggle_search(mut app, win_id, mux, now_ns),
+        .OpenLauncher => ag_open_launcher(mut app, win_id, now_ns),
+        .NextWaiting => ag_go_to_waiting(mut app, win_id, mux, now_ns),
+        .SleepTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let active: u64 = app.wins[wi].model.ws.active
+                ag_sleep_tab(mut app, win_id, active, mux, now_ns)
+            }
+        }
         .OpenSettings => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
@@ -5056,7 +5077,23 @@ priv fn bt_handle_msg(
     now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     match msg {
-        .SelectTab(idx) => bt_exec_action(mut app, win_id, BtAction.SelectTab(idx), mux, now_ns),
+        .SelectTab(idx) => {
+            bt_exec_action(mut app, win_id, BtAction.SelectTab(idx), mux, now_ns)
+            ag_wake_active(mut app, win_id, true, mux, now_ns)
+        }
+        .SleepTab(idx) => ag_sleep_tab(mut app, win_id, idx, mux, now_ns),
+        .NextWaiting => ag_go_to_waiting(mut app, win_id, mux, now_ns),
+        .ToggleRestoreTabs => {
+            app.cfg.restore_tabs = !app.cfg.restore_tabs
+            app.saved_tabs = ""
+            bt_persist_field(mut app, win_id, "restore_tabs", if app.cfg.restore_tabs { "true" } else { "false" }, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .StepSleepAfter(dir) => {
+            app.cfg.sleep_after_minutes = ag_step_minutes(app.cfg.sleep_after_minutes, dir)
+            bt_persist_field(mut app, win_id, "sleep_after_minutes", bt_fmt_u64_toml(app.cfg.sleep_after_minutes), false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
         .CloseTab(idx) => bt_request_close_tab(mut app, win_id, idx, mux, now_ns),
         .NewTab => bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns),
         .OpenSettings => bt_exec_action(mut app, win_id, BtAction.OpenSettings, mux, now_ns),
@@ -5291,6 +5328,7 @@ priv fn bt_handle_msg(
         }
         .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),
         .PalettePick(row_idx) => {
+            if ag_pick(mut app, win_id, row_idx, mux, now_ns) { return }
             let picked: Option<(BtAction, Option<u64>)> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if row_idx < app.wins[wi].model.palette_filtered.len() {
                     let ei: u64 = app.wins[wi].model.palette_filtered[row_idx]
@@ -5563,6 +5601,10 @@ priv fn bt_forward_ev_to_pane(
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { return }
     let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: now_ns, ..ev }
+    if app.wins[wi].model.panes[pi].blocked && ag_is_answer(ev) {
+        app.wins[wi].model.panes[pi].blocked = false
+        app.wins[wi].model.dirty = true
+    }
     let inp_opt: Option<ui.terminal.PaneInput> = bt_translate_pane_ev(
         mut app.wins[wi],
         pi,
@@ -5630,7 +5672,7 @@ priv fn bt_handle_overlay_event(
         match km_match_event_full(app.keymap, ev, app.platform) {
             .Matched(action) => {
                 match action {
-                    .OpenSettings | .OpenPalette | .SearchConversations | .QuitApp | .CloseWindow => {
+                    .OpenSettings | .OpenPalette | .OpenLauncher | .SearchConversations | .QuitApp | .CloseWindow => {
                         bt_exec_action(mut app, win_id, action, mux, now_ns)
                         return
                     }
@@ -6865,6 +6907,9 @@ priv fn bt_run_app_inner(
     }
     let init_cmd: str = app.initial_cmd.clone()
     let init_cwd: str = app.initial_cwd.clone()
+    let restored: Vec<AgSavedTab> = if app.keeps_tabs && app.cfg.restore_tabs { ag_load_tabs(app.cfg_store.path) } else { [] }
+    let front = ag_front_tab(restored.view_of())
+    if restored.len() > 0 { init_cwd = ag_existing_dir(restored[front].cwd) }
     let first_id: u64 = match bt_open_window_result(mut app, mux, false, parsed.cols, parsed.rows, init_cwd, init_cmd, false, now0) {
         .Ok(id) => id,
         .Err(msg) => {
@@ -6876,6 +6921,7 @@ priv fn bt_run_app_inner(
         if app.initial_cmd.len() > 0u64 && app.wins[wi].model.panes.len() > 0u64 {
             app.initial_cmd_mux_id = app.wins[wi].model.panes[0u64].mux_id
         }
+        ag_restore(mut app.wins[wi].model, restored.view_of(), front)
         bt_step_present_window(mut app.wins[wi], now0, false, true)
         bt_sync_win_titlebar(mut app.wins[wi])
     }
@@ -6944,6 +6990,10 @@ priv fn bt_run_app_inner(
         if !app.cfg_store.path.is_empty() && dm_elapsed_ns(app.last_cfg_poll_ns, post_ns) >= bt_CONFIG_POLL_NS {
             app.last_cfg_poll_ns = post_ns
             bt_sync_search(mut app, post_ns)
+            ag_tick(mut app, mux, post_ns)
+            if app.quitting || app.wins.len() == 0u64 {
+                break
+            }
             bt_sync_system_theme(mut app, mux, post_ns)
             let target_id: u64 = if app.focused_win_id != 0u64 { app.focused_win_id } else { app.wins[0u64].model.win_id }
             bt_reload_config(mut app, target_id, mux, post_ns, false)
@@ -7034,6 +7084,7 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
         .Some(d) => d.clone(),
         .None => "",
     }
+    let initial_cmd_free: bool = initial_cmd.is_empty() && initial_cwd.is_empty()
     let app: BtApp = BtApp {
         is_demo,
         is_headless,
@@ -7047,6 +7098,7 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
         home,
         local_host: bt_local_hostname(),
         kitty_limits: ui.terminal.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR")),
+        keeps_tabs: !is_demo && !is_headless && !cfg_store.path.is_empty() && initial_cmd_free,
         cfg: move cfg,
         cfg_store: move cfg_store,
         keymap: move keymap,

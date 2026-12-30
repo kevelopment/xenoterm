@@ -6,7 +6,9 @@ priv const SB_ROW_PT: f32 = 44.0
 priv const SB_SEARCH_PT: f32 = 44.0
 priv const SB_PAD_PT: f32 = 8.0
 /// How much of the terminal's background tints the glass. Lower shows more of the desktop.
-priv const SB_GLASS_ALPHA: f32 = 0.5
+priv const SB_GLASS_ALPHA: f32 = 0.78
+/// Height of the button that leads to tabs waiting for an answer.
+priv const SB_WAITING_PT: f32 = 40.0
 priv const SB_MIN_W_PT: f32 = 160.0
 priv const SB_MAX_W_PT: f32 = 480.0
 /// Width the terminal always keeps. A window too narrow for both hides the sidebar.
@@ -14,9 +16,9 @@ priv const SB_MIN_TERMINAL_PT: f32 = 240.0
 /// Half width of the strip that resizes the sidebar.
 priv const SB_GRIP_PT: f32 = 4.0
 
-/// What a program says about itself in its terminal title.
+/// What the program in a tab does. Titles only tell `Idle` and `Working`.
 @derive(Copy, Eq, Show)
-priv enum SbState { None, Idle, Working }
+priv enum SbState { None, Idle, Working, Blocked, Asleep }
 
 /// One search result: an open tab by its stable raw id, or an index into the loaded conversations.
 @derive(Copy, Eq, Show)
@@ -53,7 +55,8 @@ priv fn sb_on_grip(m: BtWinModel, x: f32, y: f32) -> bool {
 
 /// Rows that fit below the search field, never less than one.
 priv fn sb_fit(m: BtWinModel) -> u64 {
-    let room = m.win_h - bt_chrome_bar_height(m) - SB_SEARCH_PT - SB_PAD_PT
+    let waiting = if sb_waiting(m) > 0 { SB_WAITING_PT } else { 0.0 }
+    let room = m.win_h - bt_chrome_bar_height(m) - SB_SEARCH_PT - SB_PAD_PT - waiting
     if !std.f32.is_finite(room) || room < SB_ROW_PT { return 1 }
     (room / SB_ROW_PT).to_u64()
 }
@@ -92,13 +95,50 @@ priv fn sb_title_state(title: str) -> (SbState, str) {
         } else {
             break
         }
-        let len = d.len
+        // omp starts with `π: folder` until the conversation has a title.
+        let len = if c == 0x03C0 && d.len < rest.len() && rest.byte(d.len) == ':' { d.len + 1 } else { d.len }
         // The mark only counts as one when a space follows it.
         if len < rest.len() && rest.byte(len) != ' ' { break }
         state = next
         rest = rest[len..rest.len()].trim().clone()
     }
     if rest.is_empty() { (state, title.clone()) } else { (state, rest.clone()) }
+}
+
+priv fn sb_tab_state(m: BtWinModel, i: u64) -> SbState {
+    let pane = m.ws.tabs[i].focused
+    if ag_find_dormant(m, pane) is .Some(di) { return if m.dormant[di].agent is .Some(_) { .Asleep } else { .None } }
+    for p in ly_tab_panes(m.ws.tabs[i]) {
+        if bt_find_pane_idx(m.panes.view_of(), p) is .Some(pi) && m.panes[pi].blocked { return .Blocked }
+    }
+    let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), pane) else { return .None }
+    sb_pane_state(m.panes[pi])
+}
+
+priv fn sb_pane_state(p: BtPaneEntry) -> SbState {
+    if p.rest is .Asleep { .. } { return .Asleep }
+    let state = sb_title_state(p.title).0
+    // Claude Code can be set to leave its mark out of the title.
+    if state == .None && p.agent_pid > 0 { .Idle } else { state }
+}
+
+/// Background tabs whose agent waits for an answer.
+priv fn sb_waiting(m: BtWinModel) -> u64 {
+    let n: u64 = 0
+    for i in 0..m.ws.tabs.len() {
+        if i != m.ws.active && sb_tab_state(m, i) == .Blocked { n += 1 }
+    }
+    n
+}
+
+/// Repository and branch of a tab, or its folder outside a repository.
+priv fn sb_place(m: BtWinModel, i: u64) -> str {
+    if bt_find_pane_idx(m.panes.view_of(), m.ws.tabs[i].focused) is .Some(pi) {
+        let repo = m.panes[pi].repo.name.clone()
+        let branch = m.panes[pi].repo.branch.clone()
+        if !repo.is_empty() { return ch_sanitize_title(if branch.is_empty() { repo } else { "${repo} · ${branch}" }) }
+    }
+    sb_folder(m, sb_tab_cwd(m, m.ws.tabs[i]))
 }
 
 /// Folder shown under a title.
@@ -109,7 +149,7 @@ priv fn sb_folder(m: BtWinModel, cwd: str) -> str {
 priv fn sb_tab_cwd(m: BtWinModel, tab: LyTab) -> str {
     match bt_find_pane_idx(m.panes.view_of(), tab.focused) {
         .Some(pi) => m.panes[pi].cwd.clone(),
-        .None => "",
+        .None => match ag_find_dormant(m, tab.focused) { .Some(di) => m.dormant[di].cwd.clone(), .None => "" },
     }
 }
 
@@ -123,11 +163,7 @@ priv fn sb_refresh_hits(mut m: BtWinModel, query: str) {
         if ss_matches(words.view_of(), label, cwd, "") { hits.push(.Tab(ly_tab_raw(m.ws.tabs[i].id))) }
     }
     for i in ss_filter(m.convs.view_of(), query) {
-        let is_open = false
-        for p in 0..m.panes.len() {
-            if m.panes[p].conv_id == m.convs[i].id { is_open = true }
-        }
-        if !is_open { hits.push(.Conv(i)) }
+        if ag_pane_of_conv(m, m.convs[i].id) is .None { hits.push(.Conv(i)) }
     }
     m.sb_hits = move hits
 }
@@ -175,26 +211,31 @@ priv fn sb_draw_badge(mut v: ui.View<BtMsg>, pal: ChPalette, n: u64) {
     }
 }
 
-/// Leading status mark: amber while an agent works, quiet at rest, a terminal for everything else.
+/// Leading status mark. Every state has its own shape, so none depends on color alone.
 priv fn sb_draw_mark(mut v: ui.View<BtMsg>, look: SbLook, state: SbState) {
     v.row("mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
         v.decorative()
         match state {
-            .Working => ch_dot(mut v, "dot", 8.0, look.working),
-            .Idle => ch_dot(mut v, "dot", 8.0, look.idle.with_alpha(0.7)),
+            .Blocked => ch_symbol(mut v, "exclamationmark.bubble.fill", 16.0, 12.5, look.blocked),
+            .Working => ch_dot(mut v, "dot", 9.0, look.working),
+            .Idle => v.rect("ring", ui.Box {
+                w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 },
+                style: v.style(ui.Style { corners: .Circle, border: .Some(look.quiet), border_w: 1.5 }),
+            }),
+            .Asleep => ch_symbol(mut v, "moon.fill", 16.0, 10.5, look.quiet),
             .None => ch_symbol(mut v, "terminal", 16.0, 11.0, look.quiet),
         }
     }
 }
 
-priv fn sb_draw_labels(mut v: ui.View<BtMsg>, look: SbLook, title: str, detail: str, strong: bool, room: f32) {
+priv fn sb_draw_labels(mut v: ui.View<BtMsg>, look: SbLook, title: str, detail: str, strong: bool, room: f32, detail_ink: Option<ui.Color> = .None) {
     let chars = (std.f32.max(14.0, room) / 6.6).to_u64()
     v.col("labels", ui.Box { w: .Fill, gap: 5.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         v.text_box("title", ch_truncate_utf8(title, chars), .Fill, .Hug, ch_text_style(mut v,
-            if strong { look.title } else { look.quiet }, 12.5, if strong { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
+            if strong { look.title } else { look.label }, 12.5, if strong { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
         if !detail.is_empty() {
-            v.text_box("detail", ch_truncate_utf8(detail, chars), .Fill, .Hug,
-                ch_text_style(mut v, look.quiet, 11.0, ui.FACE_REGULAR))
+            v.text_box("detail", ch_truncate_utf8(detail, (std.f32.max(14.0, room) / 5.8).to_u64()), .Fill, .Hug,
+                ch_text_style(mut v, detail_ink ?? look.quiet, 11.0, if detail_ink is .Some(_) { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
         }
     }
 }
@@ -205,10 +246,14 @@ priv struct SbLook {
     glass: bool,
     ground: ui.Color,
     title: ui.Color,
+    /// Titles of the tabs in the background.
+    label: ui.Color,
     quiet: ui.Color,
     accent: ui.Color,
     working: ui.Color,
-    idle: ui.Color,
+    blocked: ui.Color,
+    /// Fill behind the button that leads to waiting tabs.
+    wash: ui.Color,
     /// Theme foreground, laid over the ground in thin veils for rows, the field and the edge.
     veil: ui.Color,
     /// Light veils look much stronger on a dark ground than dark ones on a light ground.
@@ -219,23 +264,50 @@ priv fn sb_veil(look: SbLook, a: f32) -> ui.Color {
     look.veil.with_alpha(a * look.veil_scale)
 }
 
+priv fn sb_mix(a: vt.Rgb, b: vt.Rgb, t: f32) -> vt.Rgb {
+    vt.Rgb { r: sb_mix_byte(a.r, b.r, t), g: sb_mix_byte(a.g, b.g, t), b: sb_mix_byte(a.b, b.b, t) }
+}
+
+priv fn sb_mix_byte(a: u8, b: u8, t: f32) -> u8 {
+    (a.to_f32() * (1.0 - t) + b.to_f32() * t + 0.5).to_u8()
+}
+
+/// `ink` moved toward white or black until it stands out from `ground` by at least `min` to 1.
+priv fn sb_legible_rgb(ink: vt.Rgb, ground: vt.Rgb, min: f32) -> vt.Rgb {
+    let white = vt.Rgb { r: 255, g: 255, b: 255 }
+    let black = vt.Rgb { r: 0, g: 0, b: 0 }
+    let to = if ui.terminal.srgb_contrast_ratio(white, ground) >= ui.terminal.srgb_contrast_ratio(black, ground) { white } else { black }
+    for step in 0..11 {
+        let c = sb_mix(ink, to, step.to_f32() / 10.0)
+        if ui.terminal.srgb_contrast_ratio(c, ground) >= min { return c }
+    }
+    to
+}
+
+priv fn sb_legible(ink: vt.Rgb, ground: vt.Rgb, min: f32) -> ui.Color {
+    ui.terminal.srgb_to_ui(sb_legible_rgb(ink, ground, min), 1.0)
+}
+
 priv fn sb_look(m: BtWinModel, pal: ChPalette) -> SbLook {
     let glass = sb_is_glass(m.cfg, m.platform)
     let blue = ui.terminal.srgb_to_ui(m.theme.ansi[4], 1.0)
     let fg = ui.terminal.srgb_to_ui(m.theme.fg, 1.0)
+    // Glass lets light or dark desktops through, so its text keeps a reserve.
+    let text_min: f32 = if glass { 7.5 } else { 5.5 }
     let alpha = if glass { SB_GLASS_ALPHA } else { bt_effective_bg_alpha(m.cfg) }
     SbLook {
         glass,
         // A little of the theme's blue keeps near-white and near-black themes from reading as gray.
         ground: ui.Color.over_srgb(ch_bg(pal, 1.0), blue, if pal.is_dark { 0.05 } else { 0.08 }).with_alpha(alpha),
-        // Half chrome ink, so themes with a faint foreground stay legible.
-        title: ui.Color.over_srgb(ch_ink(pal), fg, 0.5),
-        quiet: ui.Color.over_srgb(ch_quiet(pal), fg, 0.35),
+        title: sb_legible(m.theme.fg, m.theme.bg, 9.0),
+        label: sb_legible(sb_mix(m.theme.fg, m.theme.bg, 0.12), m.theme.bg, 8.0),
+        quiet: sb_legible(sb_mix(m.theme.fg, m.theme.bg, 0.4), m.theme.bg, text_min),
         accent: ui.terminal.srgb_to_ui(m.theme.link_color, 1.0),
-        working: ui.terminal.srgb_to_ui(m.theme.ansi[3], 1.0),
-        idle: ui.terminal.srgb_to_ui(m.theme.ansi[2], 1.0),
+        working: sb_legible(m.theme.ansi[4], m.theme.bg, 3.5),
+        blocked: sb_legible(m.theme.ansi[3], m.theme.bg, 5.0),
+        wash: ui.terminal.srgb_to_ui(m.theme.ansi[3], 1.0),
         veil: fg,
-        veil_scale: if pal.is_dark { 0.3 } else { 1.0 },
+        veil_scale: if pal.is_dark { 0.45 } else { 1.0 },
     }
 }
 
@@ -261,21 +333,30 @@ priv fn sb_row_box(mut v: ui.View<BtMsg>, look: SbLook, selected: bool) -> ui.Bo
 priv fn sb_draw_tab(m: BtWinModel, pal: ChPalette, look: SbLook, i: u64, width: f32, mut v: ui.View<BtMsg>) {
     let is_active = i == m.ws.active
     let hovered = v.hover_within(v.scope_id().index(i))
-    let (state, title) = sb_title_state(bt_tab_label(m, m.ws.tabs[i], i))
+    let (_, title) = sb_title_state(bt_tab_label(m, m.ws.tabs[i], i))
+    let state = sb_tab_state(m, i)
     let alerts = m.ws.tabs[i].alerts
-    let folder = sb_folder(m, sb_tab_cwd(m, m.ws.tabs[i]))
-    let status = match state { .Working => ", working", .Idle => ", idle", .None => "" }
+    let place = sb_place(m, i)
+    if place == title { place = "" }
+    let badge = alerts > 0 && state != .Blocked
+    let trailing: f32 = if hovered { if state == .Idle { 52.0 } else { 24.0 } } else if badge { 32.0 } else { 0.0 }
+    let status = match state { .Working => ", working", .Idle => ", idle", .Blocked => ", needs you", .Asleep => ", asleep", .None => "" }
+    let detail = if state != .Blocked { place } else if place.is_empty() { "Needs you" } else { "Needs you · ${place}" }
     v.row_ix(i, sb_row_box(mut v, look, is_active)) { mut v =>
         v.on_click(BtMsg.SelectTab(i))
         v.describe(ch_selection(is_active), "")
         v.describe_label(if alerts > 0 { "${title}${status}, ${alerts} new" } else { "${title}${status}" })
         sb_draw_mark(mut v, look, state)
-        sb_draw_labels(mut v, look, title, folder, is_active || alerts > 0, width - 84.0)
+        sb_draw_labels(mut v, look, title, detail, is_active || alerts > 0 || state == .Blocked, width - 60.0 - trailing,
+            if state == .Blocked { .Some(look.blocked) } else { .None })
         if hovered {
+            if state == .Idle {
+                ch_bar_button(mut v, "tab_sleep", pal, "moon", "Put Agent to Sleep", .SleepTab(i), 20.0, 10.0, ch_bg(pal, 1.0), ch_quiet(pal))
+            }
             ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", .CloseTab(i), 20.0, 9.0, ch_bg(pal, 1.0), ch_quiet(pal))
-        } else if alerts > 0 {
+        } else if badge {
             sb_draw_badge(mut v, pal, alerts)
-        } else if m.ws.tabs[i].unread && state != .Working {
+        } else if m.ws.tabs[i].unread && state == .None {
             ch_dot(mut v, "unread", 5.0, look.quiet)
         }
     }
@@ -288,10 +369,10 @@ priv fn sb_draw_hit(m: BtWinModel, look: SbLook, i: u64, selected: bool, width: 
         match m.sb_hits[i] {
             .Tab(raw) => {
                 if bt_find_tab_by_raw(m.ws.tabs.view_of(), raw) is .Some(ti) {
-                    let (state, title) = sb_title_state(bt_tab_label(m, m.ws.tabs[ti], ti))
+                    let (_, title) = sb_title_state(bt_tab_label(m, m.ws.tabs[ti], ti))
                     v.describe_label("${title}, open")
-                    sb_draw_mark(mut v, look, state)
-                    sb_draw_labels(mut v, look, title, "Open · ${sb_folder(m, sb_tab_cwd(m, m.ws.tabs[ti]))}", true, width - 56.0)
+                    sb_draw_mark(mut v, look, sb_tab_state(m, ti))
+                    sb_draw_labels(mut v, look, title, "Open · ${sb_place(m, ti)}", true, width - 56.0)
                 }
             }
             .Conv(ci) => {
@@ -341,6 +422,27 @@ priv fn sb_draw_search(mut v: ui.View<BtMsg>, look: SbLook, query: Option<str>, 
     }
 }
 
+/// Leads to the next tab that waits for an answer, wherever it is in the list.
+priv fn sb_draw_waiting(m: BtWinModel, look: SbLook, n: u64, mut v: ui.View<BtMsg>) {
+    v.row("waiting_slot", ui.Box { w: .Fill, h: .Fixed { pt: SB_WAITING_PT }, pad: ui.Insets { left: SB_PAD_PT, top: 0.0, right: SB_PAD_PT, bottom: 8.0 } }) { mut v =>
+        v.row("waiting", ui.Box {
+            w: .Fill, h: .Fixed { pt: SB_WAITING_PT - 8.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0),
+            style: v.style(ui.Style {
+                bg: .Some(look.wash.with_alpha(0.20 * look.veil_scale)), hover_bg: .Some(look.wash.with_alpha(0.28 * look.veil_scale)),
+                pressed_bg: .Some(look.wash.with_alpha(0.36 * look.veil_scale)),
+                corners: .Squircle, radius: 8.0, clip_children: true,
+            }),
+        }) { mut v =>
+            v.on_click(BtMsg.NextWaiting)
+            let label = if n == 1 { "1 tab needs you" } else { "${n} tabs need you" }
+            v.describe_label(label)
+            sb_draw_mark(mut v, look, .Blocked)
+            v.text_box("label", label, .Fill, .Hug, ch_text_style(mut v, look.title, 12.5, ui.FACE_MEDIUM))
+            v.text("keys", if m.platform is .MacOs { "⌘J" } else { "" }, ch_text_style(mut v, look.quiet, 11.0, ui.FACE_MEDIUM))
+        }
+    }
+}
+
 /// Draws the sidebar over the full window height. `top` is left free for the window buttons.
 priv fn bt_draw_sidebar(m: BtWinModel, pal: ChPalette, width: f32, top: f32, mut v: ui.View<BtMsg>) {
     let look = sb_look(m, pal)
@@ -352,6 +454,8 @@ priv fn bt_draw_sidebar(m: BtWinModel, pal: ChPalette, width: f32, top: f32, mut
         v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if top > 0.0 { v.spacer("top", .Fill, .Fixed { pt: top }) }
             sb_draw_search(mut v, look, match search { .Some((q, _)) => .Some(q.clone()), .None => .None }, width)
+            let waiting = sb_waiting(m)
+            if waiting > 0 { sb_draw_waiting(m, look, waiting, mut v) }
             v.col("rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(SB_PAD_PT, 0.0) }) { mut v =>
                 let fit = sb_fit(m)
                 match search {

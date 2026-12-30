@@ -191,6 +191,8 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         vertical_tabs: cfg.vertical_tabs,
         sidebar_glass: cfg.sidebar_glass,
         sidebar_width: cfg.sidebar_width,
+        restore_tabs: cfg.restore_tabs,
+        sleep_after_minutes: cfg.sleep_after_minutes,
         keys,
     }
 }
