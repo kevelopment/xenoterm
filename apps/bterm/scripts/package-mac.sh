@@ -352,14 +352,11 @@ if [[ "$DO_BUILD" == "1" ]]; then
   resolve_blood
   mkdir -p "$OUT_DIR"
   export MACOSX_DEPLOYMENT_TARGET
-  if [[ ! -d "$DB_DIR" ]]; then
-    (cd "$REPO_ROOT" && BLOOD_STD_STORE=0 "$BLOOD_BIN" --db "$DB_DIR" load --stage-only .)
-  fi
   BUILD_ARGS=(--db "$DB_DIR" build bterm.main -o "$BIN_STAGE")
   if [[ "$DEV_MODE" == "1" ]]; then
     BUILD_ARGS=(--db "$DB_DIR" build --dev bterm.main -o "$BIN_STAGE")
   fi
-  (cd "$REPO_ROOT" && BLOOD_STD_STORE=0 "$BLOOD_BIN" "${BUILD_ARGS[@]}")
+  (cd "$REPO_ROOT" && "$BLOOD_BIN" "${BUILD_ARGS[@]}")
 elif [[ "$STAGE_ONLY" != "1" ]]; then
   mkdir -p "$OUT_DIR"
 fi
