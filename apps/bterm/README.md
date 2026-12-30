@@ -60,6 +60,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | `notif.blood` | `dm_` | Pure `OSC 9`/`777` normalization and chunked `OSC 99` notification reassembly buffer |
 | `themes.blood` | `bt_` | Pure 42-theme catalog and `light:`/`dark:` resolver |
 | `layout.blood` | `ly_` | Pure arena-backed split-tree and tab workspace state machine keyed by stable IDs |
+| `hotkey.blood` | `hk_` | Shortcut recorder in Settings, and saving, releasing and restoring the global hotkey |
 | `config.blood` | `cfg_` | Pure TOML config parser, comment-preserving editor, renderer, and Ghostty importer |
 | `config_io.blood` | `cio_` | Filesystem persistence, atomic writes, change-polling reload, and Ghostty config discovery |
 | `redact.blood` | `dm_` | Auth-header zeroization, stdio helpers, URL redaction, and HTTP/WS error formatting |
@@ -136,6 +137,12 @@ blood build --dev bterm.main -o /tmp/bterm
   out of the title only sleeps while it reports that it is idle, as Claude Code does. `restore_tabs = true` reopens the tabs of the last run from `tabs.tsv`
   next to the config file, with agents asleep until their tab is opened; split panes and unsent text come back too.
   An agent stays awake while its input box holds attachments or more text than it shows, because that cannot be kept.
+- **Quick Terminal hotkey:** record it on macOS in Settings > Behavior > Global shortcut: click the shortcut and press
+  the new one (Esc cancels, Backspace turns it off). It needs `⌃`, `⌥` or `⌘`, except for F1 to F20. A shortcut that
+  Xenoterm or macOS already uses is refused and the old one stays. macOS does not tell whether another app uses
+  it. In `config.toml` it is `quick_terminal_hotkey = "opt+grave"`. Its key names mean positions on a US keyboard,
+  whatever the layout: `grave` is left of `1` there and beside the left Shift on ISO keyboards, whose key left of `1` is
+  `section`. Settings shows what the key types on your layout. On other platforms Settings offers a few presets.
 - **Appearance:** `appearance = "light" | "dark" | "system"` picks which half of
   `theme = "light:<name>,dark:<name>"` is used. `system` follows macOS and counts as dark elsewhere.
 - **Configuration & hot-reload:** by default `bterm` loads and saves its TOML config at

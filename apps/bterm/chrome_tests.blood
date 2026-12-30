@@ -1273,12 +1273,13 @@ test "text specimen reflects the full font-size and line-height range and scroll
 
 test "offscreen font and hotkey presets keep accessible button labels" {
     for (tab, height, label) in [
-        (BtSettingsTab.Behavior, 320.0f32, "Off"),
+        (BtSettingsTab.Behavior, 320.0f32, "Turn off global shortcut"),
         (BtSettingsTab.Typography, 260.0f32, "Menlo"),
     ] {
         let model = cht_model()
         model.win_w = 480.0
         model.win_h = height
+        model.cfg.quick_terminal_hotkey = "ctrl+grave"
         model.overlay = .Settings { tab }
         let (scene, _) = open_scene(model, 1024, .Dark)
         defer scene.close()
@@ -1619,8 +1620,8 @@ test "Settings sanitizes preset labels" {
     m.cfg.quick_terminal_hotkey = "bad\u{202e}key"
     m.overlay = .Settings { tab: .Behavior }
     let (_, text_custom) = cht_render_a11y(m)
-    assert text_custom.contains("Custom: badkey")
+    assert text_custom.contains("badkey")
     m.cfg.quick_terminal_hotkey = "\u{202e}\x07"
     let (_, text_empty) = cht_render_a11y(m)
-    assert !text_empty.contains("Custom:")
+    assert text_empty.contains("Not valid")
 }

@@ -1,0 +1,289 @@
+/// The shortcut recorder: names of recorded chords, what it does with keys, and how the global hotkey
+/// is released, saved and restored. Hosts here are headless, so nothing is registered with macOS.
+namespace bterm
+
+priv const HKT_CMD: u32 = 1u32
+priv const HKT_SHIFT: u32 = 2u32
+priv const HKT_OPT: u32 = 4u32
+priv const HKT_CTRL: u32 = 8u32
+
+priv fn hkt_ev(mods: u32, a: i32, code: i32) -> ui.engine.HostEvent { dmtm_host_event(ui.engine.EV_KEY, mods, a, code) }
+
+/// Settings with the recorder in view, in a window whose host keeps hotkeys without a system behind it.
+priv fn hkt_app(hotkey: str) -> Option<BtApp> needs { ui.WindowHost } {
+    let .Some(app) = dmtm_bt_app() else { return .None }
+    app.is_headless = false
+    app.cfg.quick_terminal_hotkey = hotkey.clone()
+    app.wins[0].sh.close()
+    app.wins[0].sh = ui.Window.open(800.0, 600.0, "", .Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    app.wins[0].model.cfg.quick_terminal_hotkey = hotkey.clone()
+    app.wins[0].model.overlay = .Settings { tab: .Behavior }
+    app.wins[0].model.is_focused = true
+    .Some(move app)
+}
+
+priv fn hkt_send(mut app: BtApp, ev: ui.engine.HostEvent, mux: view BtMux) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let _ = bt_handle_host_event(mut app, 1u64, ev, "", mux, 1000)
+}
+
+/// Saves what was recorded, as `hk_tick` does, with `owned` for a shortcut of macOS.
+priv fn hkt_save(mut app: BtApp, owned: bool, mux: view BtMux) needs { std.test.Asserts, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(press) = app.wins[0].model.hk.press else { assert false; return }
+    hk_save(mut app, 1u64, press, owned, mux, 1000)
+}
+
+test "every key a hotkey can use has one name that reads back as the same chord" {
+    let count: u64 = 0
+    for vk in 0i32..128i32 {
+        let .Some(key) = km_key_from_macos_vk(vk) else { continue }
+        count += 1
+        assert km_key_to_macos_vk(key) == .Some(vk.to_u32())
+        for bits in 0u32..16u32 {
+            let chord = BtChord { key, ctrl: (bits & 8) != 0, alt: (bits & 4) != 0, shift: (bits & 2) != 0, super_key: (bits & 1) != 0 }
+            let raw = hk_chord_str(chord)
+            assert km_parse_chord(raw, .MacOs) == .Some(chord)
+            let usable = (bits & 13) != 0 || km_is_function_key(key)
+            assert km_to_macos_hotkey(raw) == if usable {
+                .Some((vk.to_u32(), ui.Mods { cmd: chord.super_key, shift: chord.shift, opt: chord.alt, ctrl: chord.ctrl }))
+            } else { .None }
+        }
+    }
+    // 36 letters and digits, 12 other printing keys, 20 function keys, and space, tab, return, escape,
+    // backspace, delete, four arrows, home, end and page up and down.
+    assert count == 82
+    assert km_key_from_macos_vk(-1) is .None && km_key_from_macos_vk(63) is .None
+    assert hk_chord_str(BtChord { key: 96, ctrl: false, alt: true, shift: false, super_key: false }) == "opt+grave"
+}
+
+test "hotkeys from older config files keep their key" {
+    for (raw, vk) in [("ctrl+`", 50u32), ("ctrl+grave", 50), ("opt+space", 49), ("cmd+shift+grave", 50), ("global:alt+backquote", 50), ("Ctrl+K", 40)] {
+        let .Some((got, _)) = km_to_macos_hotkey(raw) else { assert false; continue }
+        assert got == vk
+    }
+}
+
+test "the recorder takes a chord by its key, not by the text a dead key would type" {
+    let r = HkRecorder { on: true }
+    assert hk_event(mut r, dmtm_host_event(ui.engine.EV_MODS, HKT_OPT, 0, 0), .MacOs) == .Stay
+    assert r.held.alt && !r.held.ctrl
+    let .Take(us) = hk_event(mut r, hkt_ev(HKT_OPT, 96, 50), .MacOs) else { assert false; return }
+    assert hk_chord_str(us.chord) == "opt+grave" && us.typed == us.chord
+    // The same key on a German keyboard types <, and its Y is where a US keyboard has Z.
+    let .Take(german) = hk_event(mut r, hkt_ev(HKT_OPT, 60, 50), .MacOs) else { assert false; return }
+    assert german.chord == us.chord && german.typed.key == 60
+    let .Take(y) = hk_event(mut r, hkt_ev(HKT_CTRL, 121, 6), .MacOs) else { assert false; return }
+    assert hk_chord_str(y.chord) == "ctrl+z" && y.typed.key == 121
+    // A dead key may come without any character, and the key left of 1 on ISO keyboards has its own name.
+    let .Take(dead) = hk_event(mut r, hkt_ev(HKT_OPT, 0, 10), .MacOs) else { assert false; return }
+    assert hk_chord_str(dead.chord) == "opt+section" && dead.typed == dead.chord
+}
+
+test "the recorder cancels, clears, and explains keys it cannot take" {
+    let r = HkRecorder { on: true }
+    assert hk_event(mut r, hkt_ev(0, ui.engine.HOST_KEY_ESCAPE, 53), .MacOs) == .Cancel
+    assert hk_event(mut r, hkt_ev(0, ui.engine.HOST_KEY_BACKSPACE, 51), .MacOs) == .Clear
+    assert hk_event(mut r, hkt_ev(0, ui.engine.HOST_KEY_DELETE, 117), .MacOs) == .Clear
+    assert hk_event(mut r, hkt_ev(HKT_CTRL, ui.engine.HOST_KEY_ESCAPE, 53), .MacOs) is .Take(_)
+    for mods in [0u32, HKT_SHIFT] {
+        r.note = ""
+        assert hk_event(mut r, hkt_ev(mods, 97, 0), .MacOs) == .Stay && r.note.contains("⌘")
+    }
+    assert hk_event(mut r, hkt_ev(0, ui.engine.HOST_KEY_F1 + 4, 96), .MacOs) is .Take(_)
+    assert hk_event(mut r, hkt_ev(HKT_SHIFT, 0, 105), .MacOs) is .Take(_)
+    // Keypad 1, and a key that was held before.
+    r.note = ""
+    assert hk_event(mut r, hkt_ev(HKT_CMD, 49, 83), .MacOs) == .Stay && !r.note.is_empty()
+    assert hk_event(mut r, hkt_ev(HKT_CMD | ui.engine.MOD_REPEAT, 107, 40), .MacOs) == .Stay
+}
+
+priv fn hkt_use(km: BtKeymap, raw: str) -> Option<str> {
+    let .Some(chord) = km_parse_chord(raw, .MacOs) else { return .None }
+    hk_app_use(km, chord, .MacOs)
+}
+
+test "shortcuts of the app are found by the character they are bound to" {
+    let km = km_build(.MacOs, [BtKeybind { chord: "ctrl+opt+x", action: "text:hi" }, BtKeybind { chord: "opt+grave", action: "toggle_quick_terminal" }, BtKeybind { chord: "cmd+t", action: "unbind" }])
+    assert hkt_use(km, "cmd+n") == .Some("New Window")
+    assert hkt_use(km, "cmd+3") == .Some("tab 3")
+    assert hkt_use(km, "opt+left") == .Some("editing text")
+    assert hkt_use(km, "ctrl+opt+x") == .Some("another shortcut")
+    assert hkt_use(km, "opt+grave") is .None && hkt_use(km, "cmd+t") is .None && hkt_use(km, "ctrl+opt+k") is .None
+}
+
+test "Settings shows what the key types here, and speaks modifiers as words" {
+    assert hk_display("opt+grave", 0, .MacOs) == "⌥`"
+    assert hk_display("opt+grave", 60, .MacOs) == "⌥<" && hk_display("ctrl+shift+z", 89, .MacOs) == "⌃⇧Y"
+    assert hk_display("cmd+space", 65, .MacOs) == "⌘Space" && hk_display("f13", 65, .MacOs) == "F13"
+    assert hk_display(" ", 65, .MacOs) == "" && hk_display("\u{202e}", 0, .MacOs) == "Not valid"
+    assert hk_spoken("⌃⌥`") == "Control Option `"
+    let m = cht_model()
+    m.platform = .MacOs
+    m.overlay = .Settings { tab: .Behavior }
+    let (_, off) = cht_render_a11y(m)
+    assert off.contains("Global shortcut") && !off.contains("Turn off global shortcut")
+    m.cfg.quick_terminal_hotkey = "opt+grave"
+    let (_, on) = cht_render_a11y(m)
+    assert on.contains("Option `") && on.contains("Turn off global shortcut")
+    m.hk = HkRecorder { on: true }
+    let (_, rec) = cht_render_a11y(m)
+    assert rec.contains("Recording") && !rec.contains("Turn off global shortcut")
+    m.hk = HkRecorder {}
+    m.cfg.quick_terminal_hotkey = "shift+a"
+    let (_, bad) = cht_render_a11y(m)
+    assert bad.contains("cannot be registered")
+}
+
+test "recording releases the hotkey, keeps keys from everything else, and saves the new one" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = hkt_app("ctrl+grave") else { assert false; return }
+        defer bt_consume_app(move app)
+        bt_sync_hotkey(mut app, mux, 1000)
+        assert app.hotkey_raw == "ctrl+grave" && app.hotkey_win_id == 1
+
+        bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000)
+        assert app.hk_win_id == 1 && app.wins[0].model.hk.on && app.hotkey_win_id == 0
+        // Nothing brings it back meanwhile, such as a reload of the config file, and the app stays.
+        app.hotkey_needs_sync = true
+        bt_reconcile_hotkey_and_liveness(mut app, mux, 1000)
+        assert app.hotkey_win_id == 0 && app.hk_win_id == 1 && !app.quitting
+        // A press that was already on its way.
+        hkt_send(mut app, dmtm_host_event(ui.engine.EV_HOTKEY, 0, 1, 0), mux)
+        assert app.wins.len() == 1
+        hkt_send(mut app, dmtm_host_event(ui.engine.EV_TEXT, 0, 0, 97), mux)
+        hkt_send(mut app, dmtm_host_event(ui.engine.EV_COMMIT, 0, 0, 97), mux)
+        // Cmd+Q is only recorded.
+        hkt_send(mut app, hkt_ev(HKT_CMD, 113, 12), mux)
+        assert !app.quitting && hk_in_view(app.wins[0].model)
+        hkt_save(mut app, false, mux)
+        assert app.wins[0].model.hk.note == "⌘Q is already used for Quit Xenoterm. Still using ⌃`."
+        assert app.hotkey_raw == "ctrl+grave" && app.cfg.quick_terminal_hotkey == "ctrl+grave"
+        // Its repeats do nothing.
+        hkt_send(mut app, hkt_ev(HKT_CMD | ui.engine.MOD_REPEAT, 113, 12), mux)
+        assert !app.quitting && hk_in_view(app.wins[0].model)
+        hkt_send(mut app, dmtm_host_event(ui.engine.EV_KEY_UP, 0, 113, 12), mux)
+
+        bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000)
+        assert app.wins[0].model.hk.note.is_empty()
+        hkt_send(mut app, hkt_ev(HKT_OPT, 96, 50), mux)
+        // Later keys come too late.
+        hkt_send(mut app, hkt_ev(HKT_OPT, 107, 40), mux)
+        hkt_save(mut app, false, mux)
+        assert app.cfg.quick_terminal_hotkey == "opt+grave" && app.hotkey_raw == "opt+grave" && app.hotkey_win_id == 1
+        assert app.wins[0].model.cfg.quick_terminal_hotkey == "opt+grave" && app.wins[0].model.hk.note.is_empty()
+        // The keys are still down, so the new hotkey waits for the next press.
+        hkt_send(mut app, dmtm_host_event(ui.engine.EV_HOTKEY, 0, 1, 0), mux)
+        assert app.wins.len() == 1 && !app.hk_quiet
+    }
+    }
+}
+
+test "the old hotkey comes back when macOS has the new one or refuses it" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = hkt_app("ctrl+grave") else { assert false; return }
+        defer bt_consume_app(move app)
+        bt_sync_hotkey(mut app, mux, 1000)
+        bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000)
+        hkt_send(mut app, hkt_ev(HKT_CMD, 96, 50), mux)
+        hkt_save(mut app, true, mux)
+        assert app.wins[0].model.hk.note == "macOS uses ⌘`. Still using ⌃`."
+        assert app.hotkey_raw == "ctrl+grave" && app.cfg.quick_terminal_hotkey == "ctrl+grave"
+
+        // A chord the host cannot register.
+        bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000)
+        let bad = BtChord { key: 43, ctrl: true, alt: false, shift: false, super_key: false }
+        hk_save(mut app, 1u64, HkPress { chord: bad, typed: bad }, false, mux, 1000)
+        assert app.wins[0].model.hk.note == "⌃+ could not be registered. Still using ⌃`."
+        assert app.hotkey_raw == "ctrl+grave" && app.hotkey_win_id == 1 && app.cfg.quick_terminal_hotkey == "ctrl+grave"
+        assert app.wins[0].model.toast.is_empty()
+        // The note goes with the page.
+        bt_handle_msg(mut app, 1u64, .SettingsTab(.Terminal), mux, 1000)
+        bt_reconcile_hotkey_and_liveness(mut app, mux, 1000)
+        assert app.wins[0].model.hk.note.is_empty()
+    }
+    }
+}
+
+test "every way out of a recording registers the hotkey again" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for way in 0u64..7u64 {
+            let .Some(app) = hkt_app("ctrl+grave") else { assert false; return }
+            defer bt_consume_app(move app)
+            bt_sync_hotkey(mut app, mux, 1000)
+            bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000)
+            assert app.hk_win_id == 1 && app.hotkey_win_id == 0
+            if way == 0 { hkt_send(mut app, hkt_ev(0, ui.engine.HOST_KEY_ESCAPE, 53), mux) }
+            if way == 1 { hkt_send(mut app, dmtm_host_event(ui.engine.EV_BLUR, 0, 0, 0), mux) }
+            if way == 2 { hkt_send(mut app, dmtm_host_event(ui.engine.EV_DOWN, 0, 16, 16), mux) }
+            if way == 3 { bt_handle_msg(mut app, 1u64, .CloseOverlay, mux, 1000) }
+            if way == 4 { bt_handle_msg(mut app, 1u64, .SettingsTab(.Appearance), mux, 1000) }
+            if way == 5 { bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000) }
+            // Quit asks first, so the app may stay.
+            if way == 6 { app.wins[0].model.overlay = .Confirm { kind: .QuitApp, running_count: 1, title: "" } }
+            bt_reconcile_hotkey_and_liveness(mut app, mux, 1000)
+            assert app.hk_win_id == 0 && !app.wins[0].model.hk.on
+            assert app.hotkey_raw == "ctrl+grave" && app.hotkey_win_id == 1 && app.cfg.quick_terminal_hotkey == "ctrl+grave"
+            // Escape closed the recorder only.
+            if way == 0 { assert hk_in_view(app.wins[0].model) }
+        }
+        // The click that ended a recording does not start the next one, but a later one does.
+        let .Some(app) = hkt_app("") else { assert false; return }
+        defer bt_consume_app(move app)
+        bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000)
+        hkt_send(mut app, dmtm_host_event(ui.engine.EV_DOWN, 0, 16, 16), mux)
+        app.wins[0].model.overlay = .Settings { tab: .Behavior }
+        bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000)
+        assert app.hk_win_id == 0
+        bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000)
+        assert app.hk_win_id == 1
+        // Closing the window ends it too.
+        bt_close_window_force(mut app, 1u64, mux)
+        assert app.hk_win_id == 0 && app.hotkey_needs_sync
+    }
+    }
+}
+
+test "a recorded or cleared hotkey is saved and read back" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = ciot_temp_dir("record-hotkey")?
+        defer { let _ = ciot_remove_tree(dir) }
+        let path = cio_join_rel(dir, "config.toml", '/')
+        std.sys.Fs.write(path, std.bytes.of_str("# mine\nquick_terminal_hotkey = \"ctrl+`\"\n"))?
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = hkt_app("") else { assert false; return }
+        defer bt_consume_app(move app)
+        let (cfg, store): (BtConfig, BtConfigStore) = cio_load(path)
+        app.cfg = move cfg
+        app.cfg_store = move store
+        bt_sync_hotkey(mut app, mux, 1000)
+        assert app.hotkey_raw == "ctrl+`"
+        bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000)
+        hkt_send(mut app, hkt_ev(HKT_OPT, 96, 50), mux)
+        hkt_save(mut app, false, mux)
+        let text = std.text.from_utf8_slice(std.sys.Fs.read(path)?.view_of()) ?? ""
+        assert text == "# mine\nquick_terminal_hotkey = \"opt+grave\"\n"
+        bt_reload_config(mut app, 1u64, mux, 1000, true)
+        assert app.cfg.quick_terminal_hotkey == "opt+grave" && app.hotkey_raw == "opt+grave"
+        bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000)
+        hkt_send(mut app, hkt_ev(0, ui.engine.HOST_KEY_BACKSPACE, 51), mux)
+        let (saved, _): (BtConfig, BtConfigStore) = cio_load(path)
+        assert saved.quick_terminal_hotkey == "" && app.hotkey_win_id == 0 && app.hk_win_id == 0
+    }
+    }
+    }
+}

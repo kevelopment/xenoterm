@@ -216,6 +216,8 @@ priv enum BtMsg {
     ToggleBellHaptic,
     PickFontPreset(u64),
     PickHotkeyPreset(u64),
+    RecordHotkey,
+    ClearHotkey,
     ImportGhostty,
     RevealConfig,
     ReloadConfig,
@@ -324,6 +326,9 @@ priv struct BtWinModel {
     priv reduce_motion: bool = false,
     /// Text of the tab name being edited.
     priv rename: ui.TextField = ui.TextField {},
+    /// Recorder of the global hotkey, and what the key of that hotkey types on the current layout.
+    priv hk: HkRecorder = HkRecorder {},
+    priv hk_label: u32 = 0,
 }
 
 /// Compact theme snapshot carried across chrome draw helpers.
@@ -3123,6 +3128,11 @@ priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, width: f32, mut v: u
     }
     v.col("hotkey", ui.Box.col(6.0)) { mut v =>
         ch_section_label(mut v, pal, "Quick Terminal")
+        if m.platform is .MacOs {
+            // Unclipped like the card below.
+            v.col("rows", ui.Box { style: v.style(card_style(pal)) }) { mut v => hk_draw_row(m, pal, mut v) }
+            return
+        }
         let active_hk = m.cfg.quick_terminal_hotkey.trim()
         let hk_presets = bt_hotkey_presets(m.platform)
         let hk_opts = Vec.with_capacity<SegOption>(hk_presets.len())
@@ -3143,7 +3153,7 @@ priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, width: f32, mut v: u
         } else {
             ""
         }
-        let hk_layout: SegLayout = if width < (if m.platform is .MacOs { 400.0 } else { 480.0 }) { .Stacked } else { .Inline }
+        let hk_layout: SegLayout = if width < 480.0 { .Stacked } else { .Inline }
         // Unclipped: a clipping card scrolled fully out of view drops its buttons from the spoken tree.
         v.col("rows", ui.Box { style: v.style(card_style(pal)) }) { mut v =>
             ch_settings_segments(mut v, "shortcut", pal, "Global shortcut", hk_opts.view_of(), sub, hk_layout)

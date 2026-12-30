@@ -72,6 +72,12 @@ priv extern service BtWinHostSys {
     fn set_std_handle(std_handle: i32, handle: Option<BtWinPtr>) -> i32 = "SetStdHandle"
     @target(os: "macos")
     fn take_drop(host: u64, mut out: [u8]) -> u64 = "blood_mac_take_drop"
+    @target(os: "macos")
+    fn capture_keys(host: u64, on: u64) -> u64 = "blood_mac_capture_keys"
+    @target(os: "macos")
+    fn key_label(key_code: u64) -> u64 = "blood_mac_key_label"
+    @target(os: "macos")
+    fn system_hotkey(key_code: u64, mods: u64) -> u64 = "blood_mac_system_hotkey"
 }
 
 @derive(Copy, Eq)
@@ -2075,6 +2081,8 @@ priv struct BtWin {
     priv tb_synced: bool = false,
     priv last_tb_h: f32 = 0.0,
     priv last_tb_rects: Vec<f32> = [],
+    /// The host hands every key over, for recording a shortcut.
+    priv keys_captured: bool = false,
 }
 
 priv struct BtApp {
@@ -2102,6 +2110,12 @@ priv struct BtApp {
     hotkey_win_id: u64 = 0u64,
     hotkey_raw: str,
     hotkey_needs_sync: bool = false,
+    /// Window recording a new hotkey, 0 for none. Nothing is registered meanwhile.
+    priv hk_win_id: u64 = 0,
+    /// The last press ended a recording, so its click must not start another one.
+    priv hk_ended_by_press: bool = false,
+    /// The keys of a recording may still be down, which must not count as pressing the hotkey.
+    priv hk_quiet: bool = false,
     last_cfg_poll_ns: u64 = 0u64,
     last_quit_token: i32 = 0i32,
     quit_prompted_this_tick: bool = false,
@@ -2838,7 +2852,7 @@ priv fn bt_has_standard_or_visible_window(wins: [BtWin]) -> bool {
 
 priv fn bt_check_resident_liveness(mut app: BtApp) {
     if !app.is_headless && !bt_has_standard_or_visible_window(app.wins.view_of())
-        && app.hotkey_win_id == 0u64 && !app.hotkey_needs_sync
+        && app.hotkey_win_id == 0u64 && !app.hotkey_needs_sync && app.hk_win_id == 0
     {
         app.quitting = true
     }
@@ -3711,6 +3725,7 @@ priv fn bt_close_window_force(
     mux: view BtMux,
 ) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.hk_win_id == win_id { hk_stop(mut app) }
     let was_hotkey_win: bool = app.hotkey_win_id == win_id
     let was_quick: bool = app.wins[wi].model.is_quick
     if was_hotkey_win {
@@ -4236,14 +4251,28 @@ priv fn bt_toggle_quick_terminal(
     }
 }
 
+/// Unregisters the hotkey without touching the setting.
+priv fn bt_release_hotkey(mut app: BtApp) needs { ui.WindowHost } {
+    let old_id: u64 = app.hotkey_win_id
+    app.hotkey_win_id = 0u64
+    app.hotkey_raw = ""
+    if old_id == 0u64 { return }
+    if bt_find_win_idx(app.wins.view_of(), old_id) is .Some(wi) {
+        let _ = app.wins[wi].sh.unregister_hotkey(bt_QUICK_HOTKEY_ID.to_u32())
+    }
+}
+
+/// `quiet` leaves reporting a failure to the caller, who finds `hotkey_raw` unchanged.
 priv fn bt_sync_hotkey(
     mut app: BtApp,
     mux: view BtMux,
     now_ns: u64,
+    quiet: bool = false,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let prev_needs_sync: bool = app.hotkey_needs_sync
     app.hotkey_needs_sync = false
-    if app.is_headless || app.quitting {
+    // A recording gets the keys first and asks for this again when it ends.
+    if app.is_headless || app.quitting || app.hk_win_id != 0 {
         return
     }
     let want: str = app.cfg.quick_terminal_hotkey.trim()
@@ -4253,14 +4282,7 @@ priv fn bt_sync_hotkey(
         return
     }
     let had_hotkey: bool = app.hotkey_win_id != 0u64 || app.hotkey_raw.len() > 0u64 || prev_needs_sync
-    if app.hotkey_win_id != 0u64 {
-        let old_id: u64 = app.hotkey_win_id
-        app.hotkey_win_id = 0u64
-        if bt_find_win_idx(app.wins.view_of(), old_id) is .Some(wi) {
-            let _ = app.wins[wi].sh.unregister_hotkey(bt_QUICK_HOTKEY_ID.to_u32())
-        }
-    }
-    app.hotkey_raw = ""
+    bt_release_hotkey(mut app)
     if want.is_empty() {
         if had_hotkey && bt_find_quick_win_id(app.wins.view_of()) is .Some(qid) {
             if bt_find_win_idx(app.wins.view_of(), qid) is .Some(qwi) {
@@ -4282,7 +4304,7 @@ priv fn bt_sync_hotkey(
         return
     }
     let .Some((vk, mods)) = parsed_hk else {
-        bt_set_toast(mut app, app.focused_win_id, "Could not register global hotkey", now_ns)
+        if !quiet { bt_set_toast(mut app, app.focused_win_id, "Could not register global hotkey", now_ns) }
         bt_check_resident_liveness(mut app)
         return
     }
@@ -4334,7 +4356,7 @@ priv fn bt_sync_hotkey(
                 bt_close_window_force(mut app, tid, mux)
                 app.hotkey_needs_sync = false
             }
-            if app.wins.len() > 0u64 {
+            if app.wins.len() > 0u64 && !quiet {
                 bt_set_toast(mut app, app.focused_win_id, "Could not register global hotkey", now_ns)
             }
         }
@@ -4347,6 +4369,7 @@ priv fn bt_reconcile_hotkey_and_liveness(
     mux: view BtMux,
     now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    hk_sync(mut app)
     if app.hotkey_needs_sync {
         app.hotkey_needs_sync = false
         if !app.quitting && !app.is_headless {
@@ -5443,6 +5466,11 @@ priv fn bt_handle_msg(
                 bt_sync_hotkey(mut app, mux, now_ns)
             }
         }
+        .RecordHotkey => {
+            if app.hk_win_id != 0 { hk_stop(mut app) } else if !app.hk_ended_by_press { hk_start(mut app, win_id) }
+            app.hk_ended_by_press = false
+        }
+        .ClearHotkey => hk_clear(mut app, win_id, mux, now_ns),
         .ImportGhostty => {
             let imported: Result<BtConfig, str> = cio_import_ghostty(mut app.cfg_store, false)
             match move imported {
@@ -5660,6 +5688,8 @@ priv fn unfocus_window(
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
     app.wins[wi].model.is_focused = false
     app.wins[wi].closing_keys = []
+    app.hk_quiet = false
+    if app.hk_win_id == win_id { hk_stop(mut app) }
     bt_finish_rename(mut app.wins[wi], true)
     app.wins[wi].ime_has_state = false
     app.wins[wi].tracker = ui.terminal.InputTracker.new()
@@ -6150,6 +6180,10 @@ priv fn bt_handle_host_event(
         return true
     }
     if ev.kind == ui.engine.EV_HOTKEY {
+        if app.hk_win_id != 0 || app.hk_quiet {
+            app.hk_quiet = false
+            return true
+        }
         if ev.a > 0i32 && ev.a.to_u64() == bt_QUICK_HOTKEY_ID {
             bt_toggle_quick_terminal(mut app, mux, now_ns)
         }
@@ -6297,7 +6331,9 @@ priv fn bt_handle_host_event(
             }
         }
     }
+    if ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_MODS { app.hk_quiet = false }
     if bt_is_held_key(mut app.wins[wi], ev) { return false }
+    if hk_handle_event(mut app, win_id, ev, mux, now_ns) { return true }
     if !(app.wins[wi].model.overlay is BtOverlay.None) {
         let before = bt_overlay_kind(app.wins[wi].model.overlay)
         if ev.kind == ui.engine.EV_MODS {
@@ -7265,6 +7301,7 @@ priv fn bt_run_app_inner(
             break
         }
         bt_sync_all_win_titlebars(mut app)
+        hk_tick(mut app, mux, now_ns)
         let wait_ms: u64 = bt_compute_wait_ms(app, std.sys.Clock.now())
         let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
         bt_poll_all_windows(mut app, wait_ms, mut polled)

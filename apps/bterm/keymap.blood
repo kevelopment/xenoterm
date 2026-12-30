@@ -208,9 +208,12 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 52] = [
     (BtAction.SendText(0u64), "text:..."),
 ]
 
+/// F13 to F20 follow F12, as AppKit numbers them.
+priv const KM_KEY_F13: i32 = 0xF710
+
 /// Single source of truth for canonical named and punctuation key tokens, shared between
 /// `km_parse_key_name` and `km_push_key_name`.
-priv const KM_CANONICAL_KEYS: [(i32, str); 36] = [
+priv const KM_CANONICAL_KEYS: [(i32, str); 47] = [
     (45i32, "minus"),
     (61i32, "equal"),
     (43i32, "plus"),
@@ -221,6 +224,10 @@ priv const KM_CANONICAL_KEYS: [(i32, str); 36] = [
     (91i32, "left_bracket"),
     (93i32, "right_bracket"),
     (96i32, "grave"),
+    (59i32, "semicolon"),
+    (39i32, "quote"),
+    // The extra key of ISO keyboards, left of 1.
+    (167i32, "section"),
     (ui.engine.HOST_KEY_SPACE, "space"),
     (ui.engine.HOST_KEY_TAB, "tab"),
     (ui.engine.HOST_KEY_ENTER, "enter"),
@@ -247,6 +254,14 @@ priv const KM_CANONICAL_KEYS: [(i32, str); 36] = [
     (ui.engine.HOST_KEY_F10, "f10"),
     (ui.engine.HOST_KEY_F11, "f11"),
     (ui.engine.HOST_KEY_F12, "f12"),
+    (KM_KEY_F13, "f13"),
+    (KM_KEY_F13 + 1, "f14"),
+    (KM_KEY_F13 + 2, "f15"),
+    (KM_KEY_F13 + 3, "f16"),
+    (KM_KEY_F13 + 4, "f17"),
+    (KM_KEY_F13 + 5, "f18"),
+    (KM_KEY_F13 + 6, "f19"),
+    (KM_KEY_F13 + 7, "f20"),
 ]
 
 /// Appends the canonical Ghostty-compatible key token for `key` to `out`, returning `false`
@@ -293,6 +308,9 @@ priv fn km_parse_key_name(lower: str) -> Option<i32> {
         "[" => .Some(91i32),
         "]" => .Some(93i32),
         "backquote" | "`" => .Some(96i32),
+        ";" => .Some(59i32),
+        "apostrophe" | "'" => .Some(39i32),
+        "\u{A7}" => .Some(167i32),
         "return" => .Some(ui.engine.HOST_KEY_ENTER),
         "esc" => .Some(ui.engine.HOST_KEY_ESCAPE),
         "del" => .Some(ui.engine.HOST_KEY_DELETE),
@@ -602,6 +620,8 @@ priv fn km_fold_shifted_key(code: i32) -> i32 {
         60i32 => 44i32,
         62i32 => 46i32,
         126i32 => 96i32,
+        58i32 => 59i32,
+        34i32 => 39i32,
         _ => code,
     }
 }
@@ -750,6 +770,22 @@ priv fn km_match_event(
     }
 }
 
+priv fn km_is_function_key(key: i32) -> bool {
+    (key >= ui.engine.HOST_KEY_F1 && key <= ui.engine.HOST_KEY_F12) || (key >= KM_KEY_F13 && key <= KM_KEY_F13 + 7)
+}
+
+/// The key at the macOS key code `vk`, the inverse of `km_key_to_macos_vk`.
+priv fn km_key_from_macos_vk(vk: i32) -> Option<i32> {
+    if vk < 0 { return .None }
+    for (key, _) in KM_CANONICAL_KEYS {
+        if km_key_to_macos_vk(key) == .Some(vk.to_u32()) { return .Some(key) }
+    }
+    for key in 48i32..123i32 {
+        if km_key_to_macos_vk(key) == .Some(vk.to_u32()) { return .Some(key) }
+    }
+    .None
+}
+
 priv fn km_key_to_macos_vk(key: i32) -> Option<u32> {
     if key == ui.engine.HOST_KEY_TAB { return .Some(48u32) }
     if key == ui.engine.HOST_KEY_SPACE { return .Some(49u32) }
@@ -766,6 +802,21 @@ priv fn km_key_to_macos_vk(key: i32) -> Option<u32> {
     if key == ui.engine.HOST_KEY_F10 { return .Some(109u32) }
     if key == ui.engine.HOST_KEY_F11 { return .Some(103u32) }
     if key == ui.engine.HOST_KEY_F12 { return .Some(111u32) }
+    if key == ui.engine.HOST_KEY_ENTER { return .Some(36u32) }
+    if key == ui.engine.HOST_KEY_BACKSPACE { return .Some(51u32) }
+    if key == ui.engine.HOST_KEY_DELETE { return .Some(117u32) }
+    if key == ui.engine.HOST_KEY_LEFT { return .Some(123u32) }
+    if key == ui.engine.HOST_KEY_RIGHT { return .Some(124u32) }
+    if key == ui.engine.HOST_KEY_DOWN { return .Some(125u32) }
+    if key == ui.engine.HOST_KEY_UP { return .Some(126u32) }
+    if key == ui.engine.HOST_KEY_HOME { return .Some(115u32) }
+    if key == ui.engine.HOST_KEY_END { return .Some(119u32) }
+    if key == ui.engine.HOST_KEY_PAGE_UP { return .Some(116u32) }
+    if key == ui.engine.HOST_KEY_PAGE_DOWN { return .Some(121u32) }
+    if key >= KM_KEY_F13 && key <= KM_KEY_F13 + 7 {
+        let codes: [u32; 8] = [105, 107, 113, 106, 64, 79, 80, 90]
+        return .Some(codes[(key - KM_KEY_F13).to_u64()])
+    }
     match key {
         97i32 => .Some(0u32),   // 'a'
         115i32 => .Some(1u32),  // 's'
@@ -812,17 +863,22 @@ priv fn km_key_to_macos_vk(key: i32) -> Option<u32> {
         109i32 => .Some(46u32), // 'm'
         46i32 => .Some(47u32),  // '.'
         96i32 => .Some(50u32),  // '`'
+        59i32 => .Some(41u32),  // ';'
+        39i32 => .Some(39u32),  // '\''
+        167i32 => .Some(10u32), // ISO section
         _ => .None,
     }
 }
 
 /// Converts a chord string into a macOS Carbon virtual key code and `ui.Mods` for
-/// `Window.register_hotkey`. Requires at least one of `ctrl`, `alt`/`opt`, or `cmd`/`super`.
+/// `Window.register_hotkey`. Requires at least one of `ctrl`, `alt`/`opt`, or `cmd`/`super`, except
+/// for function keys. A key name stands for the position that key has on a US keyboard, on every
+/// layout: `grave` is the key with code 50 even where it types something else.
 priv fn km_to_macos_hotkey(raw: str) -> Option<(u32, ui.Mods)> {
     let .Some(chord) = km_parse_chord(raw, ui.terminal.HostPlatform.MacOs) else {
         return .None
     }
-    if !chord.ctrl && !chord.alt && !chord.super_key {
+    if !chord.ctrl && !chord.alt && !chord.super_key && !km_is_function_key(chord.key) {
         return .None
     }
     let .Some(vk) = km_key_to_macos_vk(chord.key) else {
@@ -864,6 +920,8 @@ priv fn km_key_to_windows_vk(key: i32) -> Option<u32> {
         46i32 => .Some(0xBEu32), // VK_OEM_PERIOD ('.')
         47i32 => .Some(0xBFu32), // VK_OEM_2 ('/')
         96i32 => .Some(0xC0u32), // VK_OEM_3 ('`')
+        59i32 => .Some(0xBAu32), // VK_OEM_1 (';')
+        39i32 => .Some(0xDEu32), // VK_OEM_7 ('\'')
         91i32 => .Some(0xDBu32), // VK_OEM_4 ('[')
         92i32 => .Some(0xDCu32), // VK_OEM_5 ('\')
         93i32 => .Some(0xDDu32), // VK_OEM_6 (']')
@@ -939,6 +997,7 @@ priv fn km_format_key_display(key: i32, is_mac: bool) -> str {
     if key == ui.engine.HOST_KEY_F10 { return "F10" }
     if key == ui.engine.HOST_KEY_F11 { return "F11" }
     if key == ui.engine.HOST_KEY_F12 { return "F12" }
+    if key >= KM_KEY_F13 && key <= KM_KEY_F13 + 7 { return "F${key - KM_KEY_F13 + 13}" }
     if key >= 97i32 && key <= 122i32 {
         return std.text.from_scalar((key - 32i32).to_u32())
     }

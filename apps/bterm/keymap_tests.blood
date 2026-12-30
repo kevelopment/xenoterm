@@ -91,7 +91,7 @@ test "km_parse_chord handles modifiers, platforms, prefixes, plus, named keys, a
     assert km_parse_chord("cmd+a++", mac) is .None
     assert km_parse_chord("hyper+a", mac) is .None
     assert km_parse_chord("cmd+f0", mac) is .None
-    assert km_parse_chord("cmd+f13", mac) is .None
+    assert km_parse_chord("cmd+f21", mac) is .None
     assert km_parse_chord("éééééééé", mac) is .None
 }
 
@@ -268,7 +268,7 @@ test "km_to_macos_hotkey converts Carbon virtual key codes and requires a non-sh
     assert km_to_macos_hotkey("grave") is .None
     assert km_to_macos_hotkey("shift+grave") is .None
     assert km_to_macos_hotkey("shift+a") is .None
-    assert km_to_macos_hotkey("cmd+home") is .None
+    assert km_to_macos_hotkey("cmd+home") == .Some((115u32, ui.Mods { cmd: true }))
     assert km_to_macos_hotkey("cmd+plus") is .None
     assert km_to_macos_hotkey("") is .None
     assert km_to_macos_hotkey("bogus+a") is .None

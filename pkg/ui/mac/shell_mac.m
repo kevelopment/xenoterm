@@ -214,6 +214,10 @@ typedef struct MacShell {
     bool               ime_in_key;
     bool               ime_had_preedit;
     bool               ime_key_repeat;
+    // blood_mac_capture_keys: every key press goes to the app. `raw_key` is the last such key code
+    // plus one, 0 for none. Main thread only.
+    bool               raw_keys;
+    uint32_t           raw_key;
 
     // Headless telemetry: frames by kind, and Metal submit samples (microseconds).
     uint32_t           paint_n;
@@ -3330,6 +3334,30 @@ static bool key_tries_ime(uint32_t mods, int32_t named, bool ime_active, bool im
     return ime_composing || ((mods & UI_MOD_CTRL) == 0u && named == 0);
 }
 
+// Delivers a key press as EV_KEY while blood_mac_capture_keys is on, ahead of the menu bar and the
+// input method, so a dead key starts no composition. `a` is 0 for a key that types nothing. A key
+// still held when the capture ends keeps repeating here rather than as a menu shortcut.
+static bool shell_takes_raw_key(MacShell *s, NSEvent *e) {
+    uint32_t held = (uint32_t)e.keyCode + 1u;
+    if (!s->raw_keys && !(e.isARepeat && s->raw_key == held)) {
+        s->raw_key = 0u;
+        return false;
+    }
+    s->raw_key = held;
+    int32_t a = named_key_code(e.keyCode);
+    if (a == 0) {
+        NSString *base = [e charactersByApplyingModifiers:0];
+        uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
+        if (ch >= 'A' && ch <= 'Z') ch += 32u;
+        if (is_printable_key_scalar(ch)) a = (int32_t)ch;
+    }
+    inbox_push(s, (HostEvent){
+        .kind = 7u, .mods = translate_mods(e.modifierFlags) | (e.isARepeat ? UI_MOD_REPEAT : 0u),
+        .a = a, .b = (int32_t)e.keyCode, .t_ns = shell_now_ns(s),
+    });
+    return true;
+}
+
 // Opt-in headless smoke script (enabled only when BLOOD_UI_HEADLESS_SCRIPT=1 without
 // --headless-daemon / UI_WINDOW_HEADLESS_DAEMON): a move to the centre, Tab, Space, Right, Down,
 // a typed 'a' and Ctrl+Cmd+F, then 120 Hz ticks until script_len events have run, and a quit.
@@ -3833,6 +3861,8 @@ static uint64_t blood_ui_poll_impl(
                                 .t_ns = ts,
                             });
                         }
+                    } else if (t == NSEventTypeKeyDown && shell_takes_raw_key(dst, e)) {
+                        // Recording a shortcut.
                     } else if (t == NSEventTypeKeyDown && shell_key_goes_to_sibling(dst, has_sibling, overlay_active)) {
                         bool pass_close = dst->tabbed;
                         bool is_key = (e.window == [NSApp keyWindow]);
@@ -4336,6 +4366,62 @@ uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code,
     }
     s->hotkeys[free_i] = (HotkeySlot){ .used = true, .id = (uint32_t)id, .ref = ref };
     return 1;
+}
+
+/// While on, every key press in the window arrives as EV_KEY with its key code: no menu shortcut, no
+/// input method. For recording a shortcut.
+uint64_t blood_mac_capture_keys(uint64_t host, uint64_t on) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0;
+    s->raw_keys = on != 0uLL;
+    return 1;
+}
+
+/// What the key at `key_code` types without modifiers on the current keyboard layout, in upper case;
+/// 0 when it types nothing visible.
+uint64_t blood_mac_key_label(uint64_t key_code) {
+    if (key_code > 127uLL || ![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        TISInputSourceRef src = TISCopyCurrentKeyboardLayoutInputSource();
+        if (!src) return 0;
+        CFDataRef data = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData);
+        UInt32 dead = 0;
+        UniChar text[4];
+        UniCharCount len = 0;
+        OSStatus err = data ? UCKeyTranslate((const UCKeyboardLayout *)(const void *)CFDataGetBytePtr(data),
+            (UInt16)key_code, kUCKeyActionDisplay, 0, LMGetKbdType(), kUCKeyTranslateNoDeadKeysMask,
+            &dead, 4, &len, text) : paramErr;
+        CFRelease(src);
+        if (err != noErr || len == 0) return 0;
+        NSString *key = [NSString stringWithCharacters:text length:len];
+        NSString *upper = key.uppercaseString;
+        uint32_t ch = first_scalar(upper.length == key.length ? upper : key);
+        return ch > 32u && is_printable_key_scalar(ch) ? ch : 0;
+    }
+}
+
+/// Whether an enabled shortcut in System Settings > Keyboard uses this chord.
+uint64_t blood_mac_system_hotkey(uint64_t key_code, uint64_t mods) {
+    if (![NSThread isMainThread]) return 0;
+    const int all = cmdKey | shiftKey | optionKey | controlKey;
+    int want = 0;
+    if (mods & UI_MOD_CMD) want |= cmdKey;
+    if (mods & UI_MOD_SHIFT) want |= shiftKey;
+    if (mods & UI_MOD_OPT) want |= optionKey;
+    if (mods & UI_MOD_CTRL) want |= controlKey;
+    @autoreleasepool {
+        CFArrayRef list = NULL;
+        if (CopySymbolicHotKeys(&list) != noErr || !list) return 0;
+        for (NSDictionary *item in CFBridgingRelease(list)) {
+            int have = [item[(__bridge id)kHISymbolicHotKeyModifiers] intValue];
+            if (![item[(__bridge id)kHISymbolicHotKeyEnabled] boolValue]
+                || [item[(__bridge id)kHISymbolicHotKeyCode] unsignedLongLongValue] != key_code
+                || (have & all) != want) continue;
+            // Function and arrow keys always carry the Globe flag. On other keys it is a different chord.
+            if ((have & kEventKeyModifierFnMask) == 0 || key_code >= 96uLL) return 1;
+        }
+    }
+    return 0;
 }
 
 uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
@@ -5889,6 +5975,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->ime_preedit_sel_start = 0u;
     s->ime_preedit_sel_end = 0u;
     ui_ime_commit_queue_free(&s->ime_commits);
+    s->raw_keys = false;
+    s->raw_key = 0u;
     s->ime_handled_key = false;
     s->ime_in_key = false;
     s->ime_had_preedit = false;
@@ -6867,6 +6955,14 @@ static bool ime_repeat_post_key_code(NSWindow *win, NSString *chars, BOOL is_rep
     return true;
 }
 
+static bool raw_keys_post(NSWindow *win, NSString *chars, NSString *base, unsigned short key_code, NSEventModifierFlags flags, BOOL is_repeat) {
+    NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+                                 timestamp:0.0 windowNumber:win.windowNumber context:nil characters:chars
+               charactersIgnoringModifiers:base isARepeat:is_repeat keyCode:key_code];
+    if (e) [NSApp postEvent:e atStart:NO];
+    return e != nil;
+}
+
 static bool ime_repeat_post_key(NSWindow *win, NSString *chars, BOOL is_repeat) {
     return ime_repeat_post_key_code(win, chars, is_repeat, 38);
 }
@@ -7256,6 +7352,23 @@ bool ui_shell_test_ime_repeat(void) {
                 fprintf(stderr, "ime_repeat failed: adopt left ime_key_repeat set\n");
                 ok = false;
             }
+        }
+
+        // (k) Captured keys reach neither the input method (Option+` starts a composition there) nor
+        // the menu bar (Cmd+M), and one held past the capture stays out of the menu too.
+        if (ok) {
+            UiImeCursor on_cur = { .x = 0.0f, .y = 0.0f, .w = 2.0f, .h = 14.0f, .active = 1u };
+            ok = async_wake_clear_inbox(h) && blood_ui_set_ime_cursor(h, &on_cur, 1u) != 0u
+                && blood_mac_capture_keys(h, 1u) == 1u
+                && raw_keys_post(win, @"", @"`", kVK_ANSI_Grave, NSEventModifierFlagOption, NO)
+                && ime_repeat_find_kind(h, 7u, &ev) && ev.a == '`' && ev.b == kVK_ANSI_Grave
+                && ev.mods == UI_MOD_OPT && !mv.hasMarkedText
+                && raw_keys_post(win, @"m", @"m", kVK_ANSI_M, NSEventModifierFlagCommand, NO)
+                && ime_repeat_find_kind(h, 7u, &ev) && ev.b == kVK_ANSI_M && ev.mods == UI_MOD_CMD
+                && blood_mac_capture_keys(h, 0u) == 1u
+                && raw_keys_post(win, @"m", @"m", kVK_ANSI_M, NSEventModifierFlagCommand, YES)
+                && ime_repeat_find_kind(h, 7u, &ev) && ev.mods == (UI_MOD_CMD | UI_MOD_REPEAT);
+            if (!ok) fprintf(stderr, "ime_repeat failed: captured keys\n");
         }
 
         {

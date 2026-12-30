@@ -1,0 +1,329 @@
+/// Recording a keyboard shortcut in Settings (`namespace bterm`), used for the global Quick Terminal
+/// hotkey on macOS. `HkRecorder` is the control's state and `hk_event` its reaction to keys; neither
+/// knows what the shortcut is for. The rest saves the hotkey and hands its registration back.
+///
+/// A recorded name means a key position, like every hotkey in the config file: `grave` is the key with
+/// code 50 on any layout. Settings shows what that key types on the current one.
+namespace bterm
+
+/// The shortcut recorder of one window.
+priv struct HkRecorder {
+    priv on: bool = false,
+    /// Modifiers held right now.
+    priv held: vt.KeyMods = vt.KeyMods.none(),
+    /// What went wrong last, shown under the label.
+    priv note: str = "",
+    /// Chosen, and saved before the next events are read.
+    priv press: Option<HkPress> = .None,
+}
+
+/// A recorded chord: the key by its position, for registering and saving, and by the character it
+/// types, which is how the app's own shortcuts are matched.
+@derive(Copy, Eq, Show)
+priv struct HkPress {
+    priv chord: BtChord,
+    priv typed: BtChord,
+}
+
+@derive(Copy, Eq, Show)
+priv enum HkStep { Stay, Cancel, Clear, Take(HkPress) }
+
+/// Reacts to a key event while recording. `ev.b` must be the macOS key code.
+priv fn hk_event(mut r: HkRecorder, ev: ui.engine.HostEvent, platform: ui.terminal.HostPlatform) -> HkStep {
+    if r.press is .Some(_) { return .Stay }
+    let mods = ui.terminal.mods_from_host_for(ev.mods, platform)
+    if ev.kind == ui.engine.EV_MODS { r.held = mods }
+    if ev.kind != ui.engine.EV_KEY || (ev.mods & ui.engine.MOD_REPEAT) != 0 { return .Stay }
+    r.held = mods
+    let command = mods.ctrl || mods.alt || mods.super_key
+    if !command && !mods.shift {
+        if ev.a == ui.engine.HOST_KEY_ESCAPE { return .Cancel }
+        if ev.a == ui.engine.HOST_KEY_BACKSPACE || ev.a == ui.engine.HOST_KEY_DELETE { return .Clear }
+    }
+    let .Some(key) = km_key_from_macos_vk(ev.b) else {
+        r.note = "That key cannot be used. Try another one."
+        return .Stay
+    }
+    if !command && !km_is_function_key(key) {
+        r.note = "Add ⌃, ⌥ or ⌘ to that key."
+        return .Stay
+    }
+    let chord = BtChord { key, ctrl: mods.ctrl, alt: mods.alt, shift: mods.shift, super_key: mods.super_key }
+    .Take(HkPress { chord, typed: BtChord { key: km_normalize_host_key(ev.a, mods) ?? key, ..chord } })
+}
+
+/// `chord` as it is saved, such as `ctrl+opt+grave`.
+priv fn hk_chord_str(chord: BtChord) -> str {
+    let out = std.bytes.Bytes.new()
+    if chord.ctrl { out.push_str("ctrl+") }
+    if chord.alt { out.push_str("opt+") }
+    if chord.shift { out.push_str("shift+") }
+    if chord.super_key { out.push_str("cmd+") }
+    if km_push_key_name(mut out, chord.key) { out.into_str_lossy() } else { "" }
+}
+
+/// What the app itself uses `chord` for.
+priv fn hk_app_use(km: BtKeymap, chord: BtChord, platform: ui.terminal.HostPlatform) -> Option<str> {
+    for b in km.bindings.view_of() {
+        if b.chord != chord || b.action == .Unbound || b.action == .ToggleQuickTerminal { continue }
+        if km_is_edit_key(km, b.action) { return .Some("editing text") }
+        if b.action is .SelectTab(i) { return .Some("tab ${i + 1}") }
+        for entry in km_palette_entries_for(platform, km).view_of() {
+            if entry.theme_idx is .None && entry.action == b.action { return .Some(entry.title.clone()) }
+        }
+        return .Some("another shortcut")
+    }
+    .None
+}
+
+/// Text for the hotkey `raw`, with `label` in place of its key when the layout types something else
+/// there. Empty when it is off.
+priv fn hk_display(raw: str, label: u32, platform: ui.terminal.HostPlatform) -> str {
+    if raw.trim().is_empty() { return "" }
+    let .Some(chord) = km_parse_chord(raw, platform) else {
+        let clean = ch_sanitize_long_middle(raw, 24)
+        return if clean.is_empty() { "Not valid" } else { clean }
+    }
+    if label <= 32 || chord.key <= 32 || chord.key > 255 || chord.key == ui.engine.HOST_KEY_BACKSPACE {
+        return km_format_chord_display(chord, platform)
+    }
+    std.text.concat(hk_mods_display(chord.ctrl, chord.alt, chord.shift, chord.super_key), std.text.from_scalar(label))
+}
+
+priv fn hk_mods_display(ctrl: bool, alt: bool, shift: bool, super_key: bool) -> str {
+    km_format_chord_display(BtChord { key: 0, ctrl, alt, shift, super_key }, .MacOs)
+}
+
+/// `shown` with its modifier symbols as words, for a screen reader.
+priv fn hk_spoken(shown: str) -> str {
+    let out = ""
+    for part in ch_keycaps(shown).view_of() {
+        if !out.is_empty() { out.push(" ") }
+        out.push(match part {
+            "\u{2303}" => "Control",
+            "\u{2325}" => "Option",
+            "\u{21E7}" => "Shift",
+            "\u{2318}" => "Command",
+            _ => part,
+        })
+    }
+    out
+}
+
+/// Whether Settings shows the recorder.
+priv fn hk_in_view(m: BtWinModel) -> bool { m.overlay is .Settings { tab: .Behavior } }
+
+/// Starts recording in `win_id`. The hotkey is released, so its own chord can be recorded again.
+priv fn hk_start(mut app: BtApp, win_id: u64) needs { ui.WindowHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if !hk_in_view(app.wins[wi].model) { return }
+    hk_stop(mut app)
+    bt_release_hotkey(mut app)
+    app.hk_win_id = win_id
+    app.wins[wi].model.hk = HkRecorder { on: true }
+    app.wins[wi].model.dirty = true
+}
+
+/// Ends recording, if any. The hotkey is registered again at the end of this turn of the event loop.
+priv fn hk_stop(mut app: BtApp) {
+    if app.hk_win_id == 0 { return }
+    let win_id = app.hk_win_id
+    app.hk_win_id = 0
+    app.hotkey_needs_sync = true
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+        app.wins[wi].model.hk = HkRecorder {}
+        app.wins[wi].model.dirty = true
+    }
+}
+
+/// Stops recording and drops an old note once Settings shows something else, however that happened.
+priv fn hk_sync(mut app: BtApp) {
+    if app.hk_win_id != 0 {
+        let live = match bt_find_win_idx(app.wins.view_of(), app.hk_win_id) {
+            .Some(wi) => hk_in_view(app.wins[wi].model) && app.wins[wi].model.is_focused,
+            .None => false,
+        }
+        if !live { hk_stop(mut app) }
+    }
+    for wi in 0..app.wins.len() {
+        if !app.wins[wi].model.hk.note.is_empty() && !hk_in_view(app.wins[wi].model) { app.wins[wi].model.hk = HkRecorder {} }
+    }
+}
+
+/// Handles `ev` for the recorder in `win_id`. Returns whether that was all: a press outside the
+/// recorder also does what it does otherwise.
+priv fn hk_handle_event(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mux: view BtMux, now_ns: u64) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_KEY { app.hk_ended_by_press = false }
+    if app.hk_win_id != win_id { return false }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if ev.kind == ui.engine.EV_DOWN {
+        hk_stop(mut app)
+        app.hk_ended_by_press = true
+        return false
+    }
+    if ev.kind == ui.engine.EV_MODS { bt_sync_tracker_mods(mut app.wins[wi].tracker, ev, app.platform) }
+    if ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_PREEDIT
+        || ev.kind == ui.engine.EV_KEY_UP { return true }
+    if ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_MODS { return false }
+    let step = hk_event(mut app.wins[wi].model.hk, ev, app.platform)
+    app.wins[wi].model.dirty = true
+    match step {
+        .Stay => return true,
+        .Cancel => hk_stop(mut app),
+        .Clear => {
+            hk_stop(mut app)
+            hk_clear(mut app, win_id, mux, now_ns)
+        }
+        .Take(press) => app.wins[wi].model.hk.press = .Some(press),
+    }
+    // Still down, so its repeats and the hotkey it may now be must not do anything yet.
+    bt_hold_keys(mut app, [ev.a])
+    app.hk_quiet = true
+    true
+}
+
+/// Turns the hotkey off.
+priv fn hk_clear(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64)
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
+    app.cfg.quick_terminal_hotkey = ""
+    bt_persist_field(mut app, win_id, "quick_terminal_hotkey", "", true, now_ns)
+    bt_apply_config_all(mut app, mux, now_ns, false)
+    bt_sync_hotkey(mut app, mux, now_ns)
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { app.wins[wi].model.hk = HkRecorder {} }
+}
+
+/// Saves the recorded chord, unless this app or macOS (`system_owned`) uses it or it cannot be
+/// registered. Then the previous hotkey goes on working and Settings says why.
+priv fn hk_save(mut app: BtApp, win_id: u64, press: HkPress, system_owned: bool, mux: view BtMux, now_ns: u64)
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
+    hk_stop(mut app)
+    let shown = km_format_chord_display(press.typed, app.platform)
+    let old = app.cfg.quick_terminal_hotkey.clone()
+    let raw = hk_chord_str(press.chord)
+    let why = ""
+    if hk_app_use(app.keymap, press.typed, app.platform) is .Some(use_) {
+        why = "${shown} is already used for ${use_}."
+    } else if system_owned {
+        why = "macOS uses ${shown}."
+    } else {
+        app.cfg.quick_terminal_hotkey = raw.clone()
+        bt_sync_hotkey(mut app, mux, now_ns, true)
+        if !app.is_headless && app.hotkey_raw != raw {
+            app.cfg.quick_terminal_hotkey = old.clone()
+            why = "${shown} could not be registered."
+        }
+    }
+    bt_sync_hotkey(mut app, mux, now_ns)
+    if why.is_empty() {
+        bt_persist_field(mut app, win_id, "quick_terminal_hotkey", raw, true, now_ns)
+        bt_apply_config_all(mut app, mux, now_ns, false)
+        return
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let kept = hk_display(old, app.wins[wi].model.hk_label, app.platform)
+    app.wins[wi].model.hk.note = std.text.concat(why, if kept.is_empty() { " The shortcut stays off." } else { " Still using ${kept}." })
+    app.wins[wi].model.dirty = true
+}
+
+/// Runs before each wait for events: saves a recorded chord, tells the host whether to hand every key
+/// over, and looks up what the hotkey's key types on the current keyboard layout.
+priv fn hk_tick(mut app: BtApp, mux: view BtMux, now_ns: u64)
+    needs { ui.WindowHost, ui.desktop.Host, BtWinHostSys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
+    if !(std.os.target() is .MacOs) || app.is_headless { return }
+    if bt_find_win_idx(app.wins.view_of(), app.hk_win_id) is .Some(wi) {
+        if app.wins[wi].model.hk.press is .Some(press) {
+            let c = press.chord
+            let mods = ui.engine.mac_mod_bits(ui.Mods { cmd: c.super_key, shift: c.shift, opt: c.alt, ctrl: c.ctrl })
+            let owned = BtWinHostSys.system_hotkey((km_key_to_macos_vk(c.key) ?? 0).to_u64(), mods.to_u64()) == 1
+            hk_save(mut app, app.hk_win_id, press, owned, mux, now_ns)
+        }
+    }
+    for wi in 0..app.wins.len() {
+        let on = app.wins[wi].model.win_id == app.hk_win_id
+        if app.wins[wi].keys_captured != on {
+            let _ = BtWinHostSys.capture_keys(app.wins[wi].sh.host_handle(), if on { 1 } else { 0 })
+            app.wins[wi].keys_captured = on
+        }
+        if !hk_in_view(app.wins[wi].model) { continue }
+        let label: u32 = match km_to_macos_hotkey(app.cfg.quick_terminal_hotkey) {
+            .Some((vk, _)) => BtWinHostSys.key_label(vk.to_u64()).to_u32(),
+            .None => 0,
+        }
+        if label != app.wins[wi].model.hk_label {
+            app.wins[wi].model.hk_label = label
+            app.wins[wi].model.dirty = true
+        }
+    }
+}
+
+/// The Settings row: what the hotkey does or what went wrong, the recorder, and a button to turn it off.
+priv fn hk_draw_row(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    let raw = m.cfg.quick_terminal_hotkey
+    let shown = hk_display(raw, m.hk_label, m.platform)
+    let warned = !m.hk.note.is_empty()
+    let note: str = if warned {
+        m.hk.note.clone()
+    } else if m.hk.on {
+        "Esc cancels, ⌫ turns it off"
+    } else if !shown.is_empty() && km_to_macos_hotkey(raw) is .None {
+        warned = true
+        "This shortcut cannot be registered"
+    } else {
+        "Shows and hides the Quick Terminal in any app"
+    }
+    v.row("shortcut", ch_row_box(note)) { mut v =>
+        v.col("labels", ui.Box.col(2.0)) { mut v =>
+            v.text_box("label", "Global shortcut", .Fill, .Hug, ch_text_box_style(mut v, ch_ink(pal), 13.0))
+            v.text_box("detail", note, .Fill, .Hug, ch_text_box_style(mut v, if warned { ch_tone_ink(pal, .Warning) } else { ch_quiet(pal) }, 11.0))
+            v.describe_live_polite()
+        }
+        if !m.hk.on && !shown.is_empty() {
+            v.row("clear", ui.Box {
+                w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center,
+                style: v.style(ui.Style { corners: .Circle, ..press_fills(pal, card_fill(pal), .Idle) }),
+            }) { mut v =>
+                v.on_click(.ClearHotkey)
+                v.describe_label("Turn off global shortcut")
+                ch_symbol(mut v, "xmark", 12.0, 9.0, ch_muted(pal), true, .Some(ch_ink(pal)))
+            }
+        }
+        hk_draw_recorder(mut v, pal, m.hk, shown, "Global shortcut", .RecordHotkey)
+    }
+}
+
+priv fn ch_text_box_style(mut v: ui.View<BtMsg>, ink: ui.Color, size: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size, ui.FACE_REGULAR) })
+}
+
+/// The button that shows the shortcut `shown` and records another one. `name` is what it is for.
+priv fn hk_draw_recorder(mut v: ui.View<BtMsg>, pal: ChPalette, r: HkRecorder, shown: str, name: str, record: BtMsg) {
+    let held = hk_mods_display(r.held.ctrl, r.held.alt, r.held.shift, r.held.super_key)
+    let (text, ink): (str, ui.Color) = if r.on {
+        if held.is_empty() { ("Press shortcut…", ch_quiet(pal)) } else { (std.text.concat(held, "…"), ch_ink(pal)) }
+    } else if shown.is_empty() {
+        ("Off", ch_quiet(pal))
+    } else {
+        (shown.clone(), ch_ink(pal))
+    }
+    v.row("record", ui.Box {
+        w: .Hug, min_w: 124.0, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, pad: ui.Insets.xy(11.0, 0.0),
+        style: v.style(ui.Style {
+            corners: .Squircle, radius: 6.5,
+            border: .Some(if r.on { ch_accent(pal, 0.85) } else { rim_color(pal, 0.024, 0.12) }),
+            border_w: if r.on { 1.0 } else { HAIRLINE_PT },
+            ..press_fills(pal, card_fill(pal), .Selected)
+        }),
+    }) { mut v =>
+        v.on_click(record)
+        v.describe_label(name)
+        v.describe(0, if r.on { "Recording" } else if shown.is_empty() { "Off" } else { hk_spoken(shown) })
+        v.describe_click_label(if r.on { "Cancel" } else { "Record a shortcut" })
+        v.text("label", text, ch_text_style(mut v, ink, 12.5, ui.FACE_MEDIUM))
+        v.decorative()
+    }
+}
