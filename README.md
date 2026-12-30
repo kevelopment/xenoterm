@@ -25,6 +25,23 @@ One theme for light and one for dark, following the system:
 
 The projects and conversations shown are made up.
 
+## What it adds to bterm
+
+bterm already brings splits, 42 themes, a drop-down Quick Terminal, glass, Ghostty config import, Kitty graphics and
+desktop notifications. Xenoterm adds what you need to run several coding agents at once:
+
+- **Sidebar:** each tab shows its agent, folder and branch. Rename tabs, or move them to a new window.
+- **Agent status:** working, idle, asleep or "Needs you". `Cmd+J` goes to the next agent that waits for an answer.
+- **Sleep:** stops idle agents and resumes them when you open their tab, with the text you had not sent yet.
+- **Launcher:** starts agents, also in a new worktree, and resumes past conversations.
+- **Conversation search:** finds past sessions by title, folder and what you typed.
+- **Restore:** brings back tabs, splits and agents after a restart.
+- **On macOS:** drop files or paste pictures into a pane, move and delete by word and line as in iTerm2, right-click
+  menus, any shortcut for the Quick Terminal, and one theme each for light and dark mode.
+
+The agent features support Claude Code, omp and pi. "Needs you" works for Claude Code sessions started from the
+launcher. Linux and Windows are untested.
+
 ## Build
 
 You need macOS with the Xcode tools and [Blood](https://github.com/anomalyco/blood) v0.0.28.
