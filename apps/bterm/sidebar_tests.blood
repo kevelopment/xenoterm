@@ -199,8 +199,8 @@ test "the sidebar runs the full window height and the glass style leaves the ter
         assert edge.y == 0.0 && edge.h == m.win_h
         let .Some(bar) = scene.rect_of(root.child("bt_main").child("bt_bar_wrap")) else { assert false; return }
         assert bar.x == 240.0 && bar.w == m.win_w - 240.0
-        let .Some(field) = scene.rect_of(root.child("bt_sidebar").child("body").child("search_slot")) else { assert false; return }
-        assert field.y == bt_chrome_bar_height(m)
+        let .Some(rows) = scene.rect_of(root.child("bt_sidebar").child("body").child("rows")) else { assert false; return }
+        assert rows.y == bt_chrome_bar_height(m)
     }
     assert bt_tab_style(m.cfg) == .Sidebar
     m.cfg.sidebar_glass = true
@@ -212,4 +212,86 @@ test "the sidebar runs the full window height and the glass style leaves the ter
     assert fill_alpha_at(shell, ui.Rect.new(0.0, 0.0, m.win_w, m.win_h)) == 0.0
     m.cfg.vertical_tabs = false
     assert bt_tab_style(m.cfg) == .Top && !sb_is_glass(m.cfg, .MacOs)
+}
+
+/// Rects of the search in the top strip and in its own row.
+priv fn sbt_search_rects(m: BtWinModel) -> (Option<ui.Rect>, Option<ui.Rect>) {
+    let (scene, _) = open_scene(m, 1024, .Dark)
+    defer scene.close()
+    let body = ui.key("bt_root").child("bt_sidebar").child("body")
+    (scene.rect_of(body.child("strip").child("search")), scene.rect_of(body.child("search_slot").child("search")))
+}
+
+test "the search field sits beside the window buttons and leaves its row to the list" {
+    let m = sbt_model(30)
+    m.top_inset = BT_TABBAR_H_PT
+    for w in [240.0f32, 480.0] {
+        m.sidebar_w = w
+        let (strip, row) = sbt_search_rects(m)
+        let .Some(field) = strip else { assert false; return }
+        assert row is .None
+        assert field.x == TRAFFIC_LIGHT_PADDING_PT && field.right() == w - SB_PAD_PT - HAIRLINE_PT
+        // Centred with the window buttons.
+        assert field.y + field.h * 0.5 == BT_TABBAR_H_PT * 0.5
+    }
+    let closed = sb_fit(m)
+    assert closed == ((m.win_h - BT_TABBAR_H_PT - SB_PAD_PT) / SB_ROW_PT).to_u64()
+    m.overlay = .Search { query: "", selected: 0 }
+    assert sb_fit(m) == closed
+}
+
+test "a narrow sidebar opens the search from a button into a row of its own" {
+    let m = sbt_model(30)
+    m.top_inset = BT_TABBAR_H_PT
+    m.sidebar_w = SB_MIN_W_PT
+    let (button, none) = sbt_search_rects(m)
+    let .Some(b) = button else { assert false; return }
+    assert none is .None && b.w == SB_FIELD_PT && b.x >= TRAFFIC_LIGHT_PADDING_PT && b.right() == SB_MIN_W_PT - SB_PAD_PT - HAIRLINE_PT
+    sb_follow_active(mut m)
+    sb_scroll(mut m, -1000)
+    let closed = sb_fit(m)
+    m.overlay = .Search { query: "task", selected: 0 }
+    let (_, row) = sbt_search_rects(m)
+    let .Some(field) = row else { assert false; return }
+    assert field.y > BT_TABBAR_H_PT && field.w == SB_MIN_W_PT - 2.0 * SB_PAD_PT - HAIRLINE_PT
+    assert sb_fit(m) < closed
+    // Closing the search finds the list where it was left.
+    sb_follow_active(mut m)
+    m.overlay = .None
+    sb_follow_active(mut m)
+    assert m.sb_top == 0
+}
+
+test "without window buttons the search takes the whole strip, or its own row when there is none" {
+    let m = sbt_model(2)
+    m.platform = .Other
+    m.top_inset = 0.0
+    m.sidebar_w = SB_MIN_W_PT
+    let (strip, _) = sbt_search_rects(m)
+    let .Some(field) = strip else { assert false; return }
+    assert field.x == SB_PAD_PT && field.right() == SB_MIN_W_PT - SB_PAD_PT - HAIRLINE_PT
+    // Windows drags the window by the bar, so the field has to be cut out of it.
+    m.caption_right_inset = BT_WIN_CAPTION_W_PT
+    let (scene, _) = open_scene(m, 1024, .Dark)
+    defer scene.close()
+    let (_, rects) = bt_win_titlebar_hit_rects(m, scene)
+    assert rects.len() >= 4 && rects[rects.len() - 4] == SB_PAD_PT && rects[rects.len() - 2] == field.w
+    let single = sbt_model(1)
+    single.top_inset = 0.0
+    let (no_strip, row) = sbt_search_rects(single)
+    let .Some(slot) = row else { assert false; return }
+    assert no_strip is .None && slot.y == (SB_SEARCH_PT - SB_FIELD_PT) * 0.5
+}
+
+test "typed text keeps its end and the caret inside the field" {
+    let m = sbt_model(2)
+    m.top_inset = BT_TABBAR_H_PT
+    m.overlay = .Search { query: "WWWW MMMM a long query that never fits", selected: 0 }
+    let (scene, _) = open_scene(m, 1024, .Dark)
+    defer scene.close()
+    let search = ui.key("bt_root").child("bt_sidebar").child("body").child("strip").child("search")
+    let .Some(field) = scene.rect_of(search) else { assert false; return }
+    let .Some(caret) = scene.rect_of(search.child("caret")) else { assert false; return }
+    assert caret.right() <= field.right() - 7.9
+    assert caret.x > field.x + field.w * 0.6
 }

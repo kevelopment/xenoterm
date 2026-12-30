@@ -381,6 +381,9 @@ priv fn bt_win_titlebar_hit_rects(m: BtWinModel, scene: ui.Scene<BtMsg>) -> (f32
             if scene.rect_of(bar_id.child("bt_bar_actions")) is .Some(r) {
                 ch_push_hit_rect(mut rects, r)
             }
+            if scene.rect_of(root.child("bt_sidebar").child("body").child("strip").child("search")) is .Some(r) {
+                ch_push_hit_rect(mut rects, r)
+            }
             (bar_h, move rects)
         }
         .Palette { .. } | .Settings { .. } | .Confirm { .. } => {
