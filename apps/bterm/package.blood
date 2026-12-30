@@ -39,6 +39,7 @@ Package {
             "AttachConsole",
             "GetStdHandle",
             "SetStdHandle",
+            "blood_mac_take_drop",
         ]
         windows: Link {
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]

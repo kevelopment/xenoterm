@@ -70,6 +70,8 @@ priv extern service BtWinHostSys {
     fn get_std_handle(std_handle: i32) -> Option<BtWinPtr> = "GetStdHandle"
     @target(os: "windows")
     fn set_std_handle(std_handle: i32, handle: Option<BtWinPtr>) -> i32 = "SetStdHandle"
+    @target(os: "macos")
+    fn take_drop(host: u64, mut out: [u8]) -> u64 = "blood_mac_take_drop"
 }
 
 @derive(Copy, Eq)
@@ -2036,6 +2038,8 @@ priv struct BtWin {
     /// The active tab and since when it is active, as the periodic check last saw it.
     priv seen_tab: u64 = 0,
     priv seen_tab_ns: u64 = 0,
+    /// Cmd+V found a picture that still has to be saved and pasted.
+    priv paste_image: bool = false,
     bar_press_active: bool = false,
     priv chrome_buttons_down: u8 = 0u8,
     pane_buttons_down: u8 = 0u8,
@@ -3262,7 +3266,7 @@ priv fn bt_dispatch_pane_actions(
             }
             .RequestPaste => {
                 if allow_paste_request {
-                    if app.wins[wi].sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
+                    if at_clipboard(mut app, wi) is .Some(clip) {
                         let follow: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
                         app.wins[wi].model.panes[pi].state.handle_input(
                             ui.terminal.PaneInput.Paste(clip),
@@ -5028,7 +5032,7 @@ priv fn bt_exec_action(
         .Copy => bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Copy, mux, now_ns),
         .Paste => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if app.wins[wi].sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
+                if at_clipboard(mut app, wi) is .Some(clip) {
                     if app.wins[wi].model.overlay is BtOverlay.Palette { .. } | BtOverlay.Search { .. } {
                         bt_palette_append(mut app.wins[wi], clip)
                     } else if app.wins[wi].model.overlay is BtOverlay.None {
@@ -6990,6 +6994,7 @@ priv fn bt_run_app_inner(
         if app.quitting || app.wins.len() == 0u64 {
             break
         }
+        at_receive(mut app, mux, post_ns)
         bt_tick_windows(mut app, mux, post_ns)
         if !app.cfg_store.path.is_empty() && dm_elapsed_ns(app.last_cfg_poll_ns, post_ns) >= bt_CONFIG_POLL_NS {
             app.last_cfg_poll_ns = post_ns

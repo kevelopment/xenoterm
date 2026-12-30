@@ -1,0 +1,104 @@
+/// Images and files handed to a pane (`namespace bterm`): dropped on the window or pasted from the
+/// clipboard. A program gets their paths as pasted text, which agents turn into attachments.
+namespace bterm
+
+/// `path` as a shell reads it back, escaped the way Terminal does it, which agents know.
+priv fn at_escape(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let plain = b >= 128 || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+            || b == '/' || b == '.' || b == '_' || b == '-' || b == '+' || b == ',' || b == ':' || b == '@' || b == '%' || b == '='
+        if !plain { out.push_byte(92) }
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}
+
+/// Paths as one line of text. Names with line breaks or other control characters are left out.
+priv fn at_text(paths: [str]) -> str {
+    let out = ""
+    for path in paths {
+        let clean = !path.is_empty()
+        for i in 0..path.len() { if path.byte(i) < 32 || path.byte(i) == 127 { clean = false } }
+        if clean { out = "${out}${at_escape(path)} " }
+    }
+    out
+}
+
+/// What Cmd+V pastes: files copied in the Finder as paths, otherwise text. A picture without either is
+/// noted for `at_paste_image`.
+priv fn at_clipboard(mut app: BtApp, wi: u64) -> Option<str> needs { ui.WindowHost, ui.desktop.Host } {
+    let files: Vec<str> = try { ui.desktop.clipboard_read_files()? } catch { _ => [] }
+    if files.len() > 0 {
+        let text = at_text(files.view_of())
+        if !text.is_empty() { return .Some(text) }
+    }
+    if app.wins[wi].sh.clipboard_read() is .Some(clip) && !clip.is_empty() { return .Some(clip) }
+    app.wins[wi].paste_image = true
+    .None
+}
+
+/// Saves the picture on the clipboard as a file and pastes its path.
+priv fn at_paste_image(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let png: Option<Vec<u8>> = try { ui.desktop.clipboard_read_png()? } catch { _ => .None }
+    let .Some(bytes) = move png else { return }
+    let .Some(id) = ag_new_id() else { return }
+    let dir: str = match std.sys.Env.var_non_empty("TMPDIR") { .Some(d) => d, .None => "/tmp" }
+    let folder = "${if dir.ends_with("/") { dir[0..dir.len() - 1].clone() } else { dir }}/pasted-${id}"
+    let path = "${folder}/image.png"
+    let saved = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch { _ => false }
+    if saved {
+        bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Paste(at_text([path])), mux, now_ns)
+    } else {
+        bt_set_toast(mut app, win_id, "The picture could not be saved", now_ns)
+    }
+}
+
+priv fn at_split_drop(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = std.bytes.Bytes.new()
+    for b in raw {
+        if b != 0 {
+            part.push_byte(b)
+            continue
+        }
+        let path = part.into_str_lossy()
+        if !path.is_empty() { out.push(path) }
+        part = std.bytes.Bytes.new()
+    }
+    out
+}
+
+/// Hands files dropped on a window to the pane under the pointer, and finishes a picture paste.
+priv fn at_receive(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, BtWinHostSys, std.os.Libc, std.Log, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let ids: Vec<u64> = []
+    for win in app.wins.view_of() { ids.push(win.model.win_id) }
+    for win_id in ids {
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { continue }
+        if app.wins[wi].paste_image {
+            app.wins[wi].paste_image = false
+            if app.wins[wi].model.overlay is BtOverlay.None { at_paste_image(mut app, win_id, mux, now_ns) }
+        }
+        if !(std.os.target() is .MacOs) || app.is_headless { continue }
+        let host = app.wins[wi].sh.host_handle()
+        let none: Vec<u8> = []
+        let size = BtWinHostSys.take_drop(host, mut none)
+        if size == 0 || size > 1048576 { continue }
+        let raw: Vec<u8> = Vec.filled<u8>(size, 0)
+        if BtWinHostSys.take_drop(host, mut raw) != size { continue }
+        let text = at_text(at_split_drop(raw.view_of()).view_of())
+        if text.is_empty() || !(app.wins[wi].model.overlay is BtOverlay.None) { continue }
+        let res = ly_compute_rects(app.wins[wi].model.ws, bt_ws_bounds(app.wins[wi].model), BT_DIVIDER_PT)
+        if bt_hit_pane(res.panes.view_of(), app.wins[wi].pointer_x, app.wins[wi].pointer_y) is .Some(hit) {
+            if ly_active_pane(app.wins[wi].model.ws) != .Some(hit.pane) && ly_focus_pane(mut app.wins[wi].model.ws, hit.pane) {
+                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            }
+        }
+        bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Paste(text), mux, now_ns)
+    }
+}

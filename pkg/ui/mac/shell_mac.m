@@ -1469,8 +1469,19 @@ static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
     NSTrackingArea *_trackingArea;
 }
 @property (nonatomic, assign) uint64_t shellHandle;
+/// Paths dropped on the view since `blood_mac_take_drop` last took them. Main thread only.
+@property (nonatomic, strong) NSMutableArray<NSString *> *droppedPaths;
 - (void)pushNonPanelMouseDown:(NSEvent *)e button:(uint32_t)button;
 @end
+
+/// A new private folder for dropped files that have no lasting place of their own.
+static NSString *drop_folder(void) {
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [@"dropped-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES
+                                             attributes:@{NSFilePosixPermissions: @0700} error:nil];
+    return dir;
+}
 
 @interface UiMetalView () <NSUserInterfaceValidations>
 @end
@@ -2072,7 +2083,98 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
 - (void)copy:(id)sender      { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
 - (void)paste:(id)sender     { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
 - (void)selectAll:(id)sender { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+
+// --- File drops ---
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
+    NSDragOperation allowed = info.draggingSourceOperationMask;
+    return (allowed & NSDragOperationCopy) ? NSDragOperationCopy : (allowed & NSDragOperationGeneric);
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info { return [self draggingEntered:info]; }
+
+- (void)addDroppedPath:(NSString *)path at:(NSPoint)pt {
+    if (path.length == 0) return;
+    if (!self.droppedPaths) self.droppedPaths = [NSMutableArray array];
+    [self.droppedPaths addObject:path];
+    BORROW_SHELL(s, self.shellHandle);
+    if (!s) return;
+    // The move tells the app where the drop landed and ends its wait for events.
+    double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
+    inbox_push(s, (HostEvent){
+        .kind = 3u,
+        .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+        .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+        .t_ns = shell_now_ns(s),
+    });
+    post_wakeup_event();
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+    NSPasteboard *pb = info.draggingPasteboard;
+    NSPoint pt = [self convertPoint:info.draggingLocation fromView:nil];
+    BOOL taken = NO;
+    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[NSURL.class]
+                                               options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    for (NSURL *url in urls) {
+        NSString *path = url.path;
+        // The screenshot thumbnail lends a file that macOS deletes right after the drop.
+        if ([path containsString:@"/TemporaryItems/"]) {
+            NSString *kept = [drop_folder() stringByAppendingPathComponent:path.lastPathComponent];
+            if ([NSFileManager.defaultManager copyItemAtPath:path toPath:kept error:nil]) path = kept;
+        }
+        [self addDroppedPath:path at:pt];
+        taken = YES;
+    }
+    if (!taken) {
+        // Files the source writes only once they are dropped, as from Photos or Mail.
+        NSArray<NSFilePromiseReceiver *> *promises = [pb readObjectsForClasses:@[NSFilePromiseReceiver.class] options:nil];
+        for (NSFilePromiseReceiver *promise in promises) {
+            [promise receivePromisedFilesAtDestination:[NSURL fileURLWithPath:drop_folder() isDirectory:YES]
+                                               options:@{}
+                                        operationQueue:NSOperationQueue.mainQueue
+                                                reader:^(NSURL *url, NSError *error) {
+                if (!error) [self addDroppedPath:url.path at:pt];
+            }];
+            taken = YES;
+        }
+    }
+    if (!taken) {
+        NSData *png = [pb dataForType:NSPasteboardTypePNG];
+        NSData *tiff = png ? nil : [pb dataForType:NSPasteboardTypeTIFF];
+        if (tiff) png = [[NSBitmapImageRep imageRepWithData:tiff] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        NSString *path = [drop_folder() stringByAppendingPathComponent:@"image.png"];
+        if (png.length > 0 && [png writeToFile:path atomically:YES]) {
+            [self addDroppedPath:path at:pt];
+            taken = YES;
+        }
+    }
+    if (taken) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.window makeKeyAndOrderFront:nil];
+    }
+    return taken;
+}
 @end
+
+/// Takes the paths dropped on a window, each followed by a NUL. Returns their size in bytes, and only
+/// copies and clears them when `cap` holds them all.
+uint64_t blood_mac_take_drop(uint64_t host, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal_view || ![s->metal_view isKindOfClass:UiMetalView.class]) return 0;
+    UiMetalView *view = (UiMetalView *)s->metal_view;
+    if (view.droppedPaths.count == 0) return 0;
+    @autoreleasepool {
+        NSMutableData *all = [NSMutableData data];
+        for (NSString *path in view.droppedPaths) {
+            [all appendData:[path dataUsingEncoding:NSUTF8StringEncoding] ?: NSData.data];
+            [all appendBytes:"" length:1];
+        }
+        if (out && cap >= all.length) {
+            memcpy(out, all.bytes, all.length);
+            view.droppedPaths = nil;
+        }
+        return all.length;
+    }
+}
 
 typedef struct {
     uint32_t mods;
@@ -3001,6 +3103,9 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         mv.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
         mv.wantsLayer = YES;
         mv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        NSMutableArray<NSPasteboardType> *drops = [@[NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF] mutableCopy];
+        [drops addObjectsFromArray:NSFilePromiseReceiver.readableDraggedTypes];
+        [mv registerForDraggedTypes:drops];
         [root addSubview:mv];
 
         s->window = win;

@@ -71,6 +71,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | `worker.blood` | `dm_` / `bt_` | Single-pane threaded PTY worker (`dm_local_worker`) and multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
 | `sidebar.blood` | `sb_` | Vertical tab list, conversation search, and notification badges |
 | `drafts.blood` | `dr_` | Reads unsent text from an agent's input box and types it back |
+| `attach.blood` | `at_` | Dropped files and pasted pictures as paths |
 | `agents.blood` | `ag_` | Launcher entries, agent status, sleep and resume, saved tabs, and repository lookup |
 | `sessions.blood` | `ss_` | Conversation index for Claude Code, omp, and pi |
 | `main.blood` | `dm_` / `bt_` | `bterm.main` entry point, multi-window/tab/split app host (`bt_run_app`), and single-pane host (`dm_run_single`) |
@@ -102,6 +103,8 @@ blood build --dev bterm.main -o /tmp/bterm
   shows "Needs you", and `Cmd+J` (`Ctrl+Shift+J`) goes to the next one. Claude Code reports questions
   through a hook that Xenoterm passes with `--settings` when it starts the session; your own settings
   are not changed. Sessions you start by hand, omp and pi only report working and idle.
+- **Pictures & files (macOS):** drop files, screenshots or pictures on a pane, or paste them with `Cmd+V`. The pane gets
+  their paths, which Claude Code and omp turn into attachments. Pictures without a file are saved in the temporary folder.
 - **Sleep & restore:** `Cmd+Shift+S` (`Ctrl+Shift+S`) stops an idle Claude Code, omp or pi session and
   keeps its tab; opening the tab resumes it. Text typed but not sent is typed back then.
   An agent that works, waits

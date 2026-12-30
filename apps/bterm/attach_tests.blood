@@ -1,0 +1,16 @@
+/// Paths of dropped and pasted files as text.
+namespace bterm
+
+test "paths are escaped for the shell and joined on one line" {
+    assert at_escape("/a/Screenshot 1 (2).png") == "/a/Screenshot\\ 1\\ \\(2\\).png"
+    assert at_escape("/a/it's $$x;`y`\\é.png") == "/a/it\\'s\\ \\$$x\\;\\`y\\`\\\\é.png"
+    assert at_text(["/a.png", "", "/b\nrm.png", "/c d.png"]) == "/a.png /c\\ d.png "
+    let none: Vec<str> = []
+    assert at_text(none.view_of()) == ""
+}
+
+test "dropped paths are split at their end marks" {
+    let raw = std.bytes.of_str("/a\0/b c\0")
+    let paths = at_split_drop(raw.view_of())
+    assert paths.len() == 2 && paths[0] == "/a" && paths[1] == "/b c"
+}
