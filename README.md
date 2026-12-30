@@ -2,8 +2,8 @@
 
 # Xenoterm
 
-A light terminal for working with coding agents: vertical tabs with agent status and notifications, a launcher for
-agents, worktrees and past conversations, and idle agents that sleep until you return. The command is `xeno`.
+A light terminal for working with coding agents: search past sessions and reopen them with Enter, see which agent
+needs you, and let idle agents sleep until you return. The command is `xeno`.
 
 ![Three layered Xenoterm windows: a coding session with the glass sidebar, the launcher, and the Appearance settings.](docs/screenshots/splash.webp)
 
@@ -30,11 +30,12 @@ The projects and conversations shown are made up.
 bterm already brings splits, 42 themes, a drop-down Quick Terminal, glass, Ghostty config import, Kitty graphics and
 desktop notifications. Xenoterm adds what you need to run several coding agents at once:
 
+- **Search past sessions:** `Cmd+Shift+F` finds closed Claude Code, omp and pi sessions from all your folders at once,
+  by title, folder or the start of what you typed. Enter reopens one in a new tab, in its own folder.
 - **Sidebar:** each tab shows its agent, folder and branch. Rename tabs, or move them to a new window.
 - **Agent status:** working, idle, asleep or "Needs you". `Cmd+J` goes to the next agent that waits for an answer.
 - **Sleep:** stops idle agents and resumes them when you open their tab, with the text you had not sent yet.
 - **Launcher:** starts agents, also in a new worktree, and resumes past conversations.
-- **Conversation search:** finds past sessions by title, folder and what you typed.
 - **Restore:** brings back tabs, splits and agents after a restart.
 - **On macOS:** drop files or paste pictures into a pane, move and delete by word and line as in iTerm2, right-click
   menus, any shortcut for the Quick Terminal, and one theme each for light and dark mode.
