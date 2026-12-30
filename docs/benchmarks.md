@@ -1,0 +1,52 @@
+# Benchmarks
+
+Reference numbers for Xenoterm, Ghostty and iTerm. Lower is better everywhere.
+
+## Baseline: 30 December 2026
+
+| | Xenoterm 0.1.0 | Ghostty 1.4.0 | iTerm 3.7.11 |
+|---|---|---|---|
+| Startup until the shell runs | 0.16 s | 0.23 s | 0.50 s |
+| Memory, 1 tab | 165 MB | 176 MB | 218 MB |
+| Memory, 10 tabs | 68 MB (1) | 272 MB | 259 MB |
+| Memory, 10 tabs with full scrollback | 320 MB | 291 MB | 379 MB |
+| Memory, 1 tab after printing 270 MB | 213 MB | 181 MB | 256 MB |
+| Peak memory while printing | 213 MB | 192 MB | 506 MB |
+| CPU idle, 1 tab | 0.7% | 0.3% | 1.4% |
+| CPU idle, 10 tabs | 0.34% | 0.36% | 7.05% |
+| CPU with an agent-like stream | 6.5% | 6.8% | 27% |
+| Print 60 MB of plain text | 0.41 s | 0.21 s | 0.55 s |
+| Print 30 MB of colored text | 0.18 s | 0.14 s | 2.37 s |
+
+(1) Lower than with one tab because macOS had released about 90 MB of graphics memory by then. The
+trigger is not known, so don't quote this number on its own.
+
+Sleeping agents, one run: 10 idle Claude Code sessions used about 700 MB in total, and 62 MB with 9
+of them asleep.
+
+## Setup
+
+- MacBook with Apple M5 Pro, 64 GB, macOS 27.2, on AC power.
+- Menlo 13, 120 × 40 cells, 10,000 lines of scrollback, otherwise default settings.
+- Xenoterm is commit `5e4009f` plus a small hook that opens extra tabs at launch.
+- Each value is the median of the valid runs. Runs where the window was not in front were dropped,
+  which leaves two runs for Ghostty's single-tab numbers.
+
+## Method
+
+- **Memory** is the physical footprint, the number Activity Monitor shows. iTerm includes its server
+  process. Shells and agents are not counted, except in the sleep test.
+- **CPU** is user plus system time of the terminal over 10 seconds, as a share of one core.
+- **Agent-like stream** redraws a status line 30 times a second and prints two lines five times a
+  second.
+- **Printing** ends when the terminal answers a cursor position request sent after the last byte.
+- **Full scrollback** is 12,000 lines in each tab.
+
+## Limits
+
+Some numbers can't drop much further, whatever the terminal does:
+
+- macOS hands terminal output over about 1 KB at a time. A simple program that reads the same output
+  and throws it away needs 0.31 s for the plain text and 0.19 s for the colored text. Reading and
+  parsing on separate threads can beat that, as Ghostty shows, but not by a factor of ten.
+- `/usr/bin/login` alone takes about 40 ms, and zsh 3 ms, before macOS app launch time.
