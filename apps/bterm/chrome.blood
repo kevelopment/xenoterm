@@ -153,6 +153,8 @@ priv enum BtConfirmKind {
     ClosePane(u64),
     CloseTab(u64),
     CloseWindow,
+    /// Closing the last pane or tab of a window, which closes the window too.
+    CloseLastTab,
     QuitApp,
     ImportGhostty,
     ClipboardWrite,
@@ -169,7 +171,7 @@ priv enum BtOverlay {
     /// Conversation search, typed into the sidebar.
     Search { query: str, selected: u64 },
     Settings { tab: BtSettingsTab },
-    Confirm { kind: BtConfirmKind, running_count: u64, title: str, native_alert: Option<ui.AlertId> = .None },
+    Confirm { kind: BtConfirmKind, running_count: u64, title: str, native_alert: Option<ui.AlertId> = .None, remember: bool = false },
 }
 
 @derive(Copy, Eq, Show)
@@ -201,6 +203,9 @@ priv enum BtMsg {
     ToggleCopyOnSelect,
     SetClipboardWrite(BtClipboardPolicy),
     ToggleConfirmClose,
+    ToggleConfirmCloseTab,
+    ToggleConfirmQuit,
+    ToggleConfirmRemember,
     ToggleRestoreTabs,
     StepSleepAfter(i32),
     SleepTab(u64),
@@ -2327,12 +2332,17 @@ priv fn ch_settings_toggle(
     label: str,
     on: bool,
     msg: BtMsg,
+    // Extra left padding for an option that belongs to the row above.
+    indent: f32 = 0.0,
+    // Greys the row out; the message handler must ignore it too.
+    enabled: bool = true,
 ) {
     v.stack(key, ui.Box { h: .Fixed { pt: 40.0 } }) { mut v =>
         let owner = v.scope_id().child("action")
         v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
-            color: .Some(ch_ink(pal)), font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left), text_trim: .Cap,
-            pad: ui.Insets { left: SETTINGS_ROW_PADDING_PT, top: 0.0, right: 62.0, bottom: 0.0 },
+            color: .Some(if enabled { ch_ink(pal) } else { ch_quiet(pal) }),
+            font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left), text_trim: .Cap,
+            pad: ui.Insets { left: SETTINGS_ROW_PADDING_PT + indent, top: 0.0, right: 62.0, bottom: 0.0 },
             ..press_fills(pal, card_fill(pal), .Idle)
         }), msg)
         v.describe_switch(on)
@@ -2340,8 +2350,10 @@ priv fn ch_settings_toggle(
             h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(SETTINGS_ROW_PADDING_PT, 0.0),
         }) { mut v =>
             v.decorative()
-            let track = if on { ch_accent_fill(pal) } else { ch_tone(pal, 0x3E4047, 0xD4D6DC) }
-            let knob = if on || !pal.is_dark { ch_white(1.0) } else { ui.Color.from_rgb(0xE2E3E7, 1.0) }
+            let track = if on && enabled { ch_accent_fill(pal) } else { ch_tone(pal, 0x3E4047, 0xD4D6DC) }
+            let knob = if !enabled {
+                ch_quiet(pal)
+            } else if on || !pal.is_dark { ch_white(1.0) } else { ui.Color.from_rgb(0xE2E3E7, 1.0) }
             v.row("track", ui.Box {
                 w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 20.0 }, pad: ui.Insets.all(2.0),
                 align: .Center, justify: if on { .End } else { .Start },
@@ -3050,6 +3062,12 @@ priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, width: f32, mut v: u
         v.col("rows", ch_group_box(mut v, pal)) { mut v =>
             ch_settings_toggle(mut v, "confirm_close", pal, "Confirm before closing active sessions",
                 m.cfg.confirm_close, .ToggleConfirmClose)
+            ch_inset_divider(mut v, "before_confirm_tab", pal)
+            ch_settings_toggle(mut v, "confirm_close_tab", pal, "When closing tabs",
+                m.cfg.confirm_close_tab, .ToggleConfirmCloseTab, 16.0, m.cfg.confirm_close)
+            ch_inset_divider(mut v, "before_confirm_quit", pal)
+            ch_settings_toggle(mut v, "confirm_quit", pal, "When quitting or closing windows",
+                m.cfg.confirm_quit, .ToggleConfirmQuit, 16.0, m.cfg.confirm_close)
             ch_inset_divider(mut v, "before_restore", pal)
             ch_settings_toggle(mut v, "restore_tabs", pal, "Reopen tabs after a restart",
                 m.cfg.restore_tabs, .ToggleRestoreTabs)
@@ -3502,7 +3520,7 @@ priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -
             let preview = ch_truncate_utf8(clean, 96u64)
             "A terminal program wants to copy this text to your clipboard: “${preview}”"
         }
-        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp => {
+        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .CloseLastTab | .QuitApp => {
             let name = ch_truncate_utf8(clean, CH_TAB_LABEL_CHARS)
             let location = if name.is_empty() { "" } else { " in “${name}”" }
             if running_count == 1 { return "This will end the running session${location}." }
@@ -3547,17 +3565,26 @@ priv fn confirm_heading(kind: BtConfirmKind) -> str {
     match kind {
         .ClosePane(_) => "Close pane?",
         .CloseTab(_) => "Close tab?",
-        .CloseWindow => "Close window?",
+        .CloseWindow | .CloseLastTab => "Close window?",
         .QuitApp => "Quit Xenoterm?",
         .ImportGhostty => "Replace existing config?",
         .ClipboardWrite => "Allow clipboard write?",
     }
 }
 
+/// The setting that "Remember this choice" turns off, for the dialogs that offer it.
+priv fn confirm_remember_key(kind: BtConfirmKind) -> Option<str> {
+    match kind {
+        .ClosePane(_) | .CloseTab(_) | .CloseLastTab => .Some("confirm_close_tab"),
+        .CloseWindow | .QuitApp => .Some("confirm_quit"),
+        .ImportGhostty | .ClipboardWrite => .None,
+    }
+}
+
 priv fn confirm_action(kind: BtConfirmKind) -> (str, ConfirmRole) {
     match kind {
         .QuitApp => ("Quit", .Destroy),
-        .ClosePane(_) | .CloseTab(_) | .CloseWindow => ("Close", .Destroy),
+        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .CloseLastTab => ("Close", .Destroy),
         .ImportGhostty => ("Replace", .Proceed),
         .ClipboardWrite => ("Allow", .Proceed),
     }
@@ -3569,6 +3596,7 @@ priv fn bt_draw_confirm(
     kind: BtConfirmKind,
     running_count: u64,
     title: str,
+    remember: bool,
     mut v: ui.View<BtMsg>,
 ) {
     let heading: str = confirm_heading(kind)
@@ -3604,6 +3632,11 @@ priv fn bt_draw_confirm(
                         v.text_box("detail", detail, .Fill, .Hug, v.style(ui.Style {
                             color: .Some(ch_quiet(pal)), font: ui.Font.sized(13.0, ui.FACE_REGULAR),
                         }))
+                        if confirm_remember_key(kind) is .Some(_) {
+                            let theme: ui.tokens.Theme = if pal.is_dark { .Dark } else { .Light }
+                            let state: ui.kit.CheckState = if remember { .Checked } else { .Unchecked }
+                            ui.kit.checkbox(mut v, "remember", "Remember this choice", state, BtMsg.ToggleConfirmRemember, theme)
+                        }
                     }
                     v.row("actions", ui.Box {
                         h: .Fixed { pt: actions_height }, gap: 8.0,
@@ -3664,9 +3697,9 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
             .None | .Search { .. } => {}
             .Palette { query, selected } => bt_draw_palette(m, pal, query, selected, mut v),
             .Settings { tab, .. } => bt_draw_settings(m, pal, tab, mut v),
-            .Confirm { kind, running_count, title, native_alert } => {
+            .Confirm { kind, running_count, title, native_alert, remember } => {
                 if native_alert is .None {
-                    bt_draw_confirm(m, pal, kind, running_count, title, mut v)
+                    bt_draw_confirm(m, pal, kind, running_count, title, remember, mut v)
                 } else if kind is .ImportGhostty {
                     bt_draw_settings(m, pal, .Behavior, mut v)
                 }

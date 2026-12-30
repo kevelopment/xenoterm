@@ -117,6 +117,8 @@ test "cfg_clone deep-copies all fields independently" {
         scrollback_lines: 25000u64,
         shell_integration: false,
         confirm_close: false,
+        confirm_close_tab: false,
+        confirm_quit: false,
         copy_on_select: true,
         clipboard_write: BtClipboardPolicy.Ask,
         bell_visual: false,

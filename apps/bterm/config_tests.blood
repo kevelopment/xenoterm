@@ -19,6 +19,8 @@ test "cfg_default sets expected field defaults" {
     assert cfg.scrollback_lines == 10000u64
     assert cfg.shell_integration
     assert cfg.confirm_close
+    assert cfg.confirm_close_tab
+    assert cfg.confirm_quit
     assert !cfg.copy_on_select
     assert cfg.clipboard_write == BtClipboardPolicy.Allow
     assert cfg.bell_visual
@@ -338,4 +340,14 @@ test "cfg_import_ghostty splits keybind chords ending in equals without breaking
     assert km_match_event(keymap, kmt_key_ev(KMT_MOD_CTRL_OTHER_SUPER, '='), .MacOs) == .Some(.SendText(8))
     assert keymap.send_texts[8] == "="
     assert km_match_event(keymap, kmt_key_ev(KMT_MOD_PRIMARY | KMT_MOD_CTRL_OTHER_SUPER, '='), .MacOs) == .Some(.EqualizeSplits)
+}
+
+test "confirm_close_tab and confirm_quit parse and serialise" {
+    let .Ok(load) = cfg_parse_toml("confirm_close_tab = false\nconfirm_quit = false\n") else { assert false; return }
+    assert load.warnings.len() == 0u64
+    assert !load.config.confirm_close_tab
+    assert load.config.confirm_close
+    assert !load.config.confirm_quit
+    assert cfg_render_toml(load.config).contains("confirm_close_tab = false\n")
+    assert cfg_render_toml(load.config).contains("confirm_quit = false\n")
 }

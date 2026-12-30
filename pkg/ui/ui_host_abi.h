@@ -73,20 +73,24 @@
 #define UI_EV_HIDDEN      20u
 // Native window-attached alert sheet completion (from blood_ui_show_alert).
 // a is the non-zero token returned by blood_ui_show_alert (1..=INT32_MAX);
-// b is UI_ALERT_CONFIRM (1) or UI_ALERT_CANCEL (0); mods is 0.
+// b is UI_ALERT_CONFIRM (1) or UI_ALERT_CANCEL (0); mods is UI_ALERT_REMEMBERED when the
+// UI_ALERT_REMEMBER box was ticked, else 0.
 // Matches ui.EV_ALERT in pkg/ui/host/abi.blood.
 #define UI_EV_ALERT       21u
 #define UI_ALERT_CANCEL   0
 #define UI_ALERT_CONFIRM  1
+#define UI_ALERT_REMEMBERED 1u
 // blood_ui_show_alert flags: bits 0..=1 select style (3 is rejected), bit 2 marks the primary
-// button destructive, and bit 3 replaces an active host-owned alert sheet on the same window.
+// button destructive, bit 3 replaces an active host-owned alert sheet on the same window, and
+// bit 4 adds an unticked "Remember this choice" box.
 #define UI_ALERT_STYLE_MASK          3uLL
 #define UI_ALERT_STYLE_WARNING       0uLL
 #define UI_ALERT_STYLE_INFORMATIONAL 1uLL
 #define UI_ALERT_STYLE_CRITICAL      2uLL
 #define UI_ALERT_DESTRUCTIVE         4uLL
 #define UI_ALERT_REPLACE             8uLL
-#define UI_ALERT_FLAGS_MASK          (UI_ALERT_STYLE_MASK | UI_ALERT_DESTRUCTIVE | UI_ALERT_REPLACE)
+#define UI_ALERT_REMEMBER            16uLL
+#define UI_ALERT_FLAGS_MASK          (UI_ALERT_STYLE_MASK | UI_ALERT_DESTRUCTIVE | UI_ALERT_REPLACE | UI_ALERT_REMEMBER)
 #define UI_ALERT_MAX_TEXT_BYTES      4096uLL
 #define UI_ALERT_MAX_BUTTON_BYTES    256uLL
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.

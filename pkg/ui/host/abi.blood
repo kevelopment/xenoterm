@@ -20,18 +20,22 @@ pub const EV_HIDDEN: u32 = 20u32
 /// Native window-attached alert sheet completion (`UI_EV_ALERT` in `ui_host_abi.h`).
 /// `a` is `AlertId.raw()` for the sheet returned by `Window.show_alert` (`1..=0x7FFF_FFFF`).
 /// `b` is `ALERT_CONFIRM` (`1`) when the primary button was chosen, or `ALERT_CANCEL` (`0`)
-/// when cancelled or dismissed (callers should check `ev.b == ui.ALERT_CONFIRM`). `mods` is `0`.
+/// when cancelled or dismissed (callers should check `ev.b == ui.ALERT_CONFIRM`). `mods` is
+/// `ALERT_REMEMBERED` when the box of an `Alert.remember` sheet was ticked, else `0`.
 pub const EV_ALERT: u32 = 21u32
 /// `EV_ALERT` `b` value when the alert sheet was cancelled or dismissed.
 pub const ALERT_CANCEL: i32 = 0i32
 /// `EV_ALERT` `b` value when the alert sheet's primary button was chosen.
 pub const ALERT_CONFIRM: i32 = 1i32
+/// `EV_ALERT` `mods` value when the "Remember this choice" box was ticked.
+pub const ALERT_REMEMBERED: u32 = 1u32
 
 priv const ALERT_STYLE_WARNING: u64 = 0u64
 priv const ALERT_STYLE_INFORMATIONAL: u64 = 1u64
 priv const ALERT_STYLE_CRITICAL: u64 = 2u64
 priv const ALERT_FLAG_DESTRUCTIVE: u64 = 4u64
 priv const ALERT_FLAG_REPLACE: u64 = 8u64
+priv const ALERT_FLAG_REMEMBER: u64 = 16u64
 
 /// Non-zero identifier for an active native alert sheet (`1..=0x7FFF_FFFF`).
 @derive(Eq, Ord, Hash, Show, Copy)
@@ -97,6 +101,8 @@ pub struct Alert {
     /// undrained completion is never discarded; if a foreign sheet blocks the replacement
     /// after dismissal, `ALERT_CANCEL` is delivered for the dismissed sheet.
     pub replace: bool = false,
+    /// Shows an unticked "Remember this choice" box, reported in `EV_ALERT`'s `mods` (macOS).
+    pub remember: bool = false,
 }
 
 priv fn alert_flags(alert: ui.Alert) -> u64 {
@@ -107,6 +113,7 @@ priv fn alert_flags(alert: ui.Alert) -> u64 {
     }
     if alert.action is .Destructive { bits = bits | ALERT_FLAG_DESTRUCTIVE }
     if alert.replace { bits = bits | ALERT_FLAG_REPLACE }
+    if alert.remember { bits = bits | ALERT_FLAG_REMEMBER }
     bits
 }
 
@@ -626,7 +633,8 @@ pub extern service WindowHost {
     /// embedded NUL, with `title` and `confirm` non-empty; `title` and `message` accept up to
     /// `4096` bytes and `confirm` and `cancel` up to `256` bytes (empty `cancel` omits the cancel
     /// button). `flags` packs style in bits `0..=1` (`0` warning, `1` informational, `2` critical;
-    /// `3` and bits outside `0..=3` are rejected), bit `2` destructive, and bit `3` replace.
+    /// `3` and bits outside `0..=4` are rejected), bit `2` destructive, bit `3` replace, and bit `4`
+    /// the "Remember this choice" box.
     /// Miniaturized windows are accepted and deminiaturized. Returns a non-zero token in
     /// `1..=0x7FFF_FFFF` (delivered in `EV_ALERT`'s `a` field with `b` set to `ALERT_CONFIRM` or
     /// `ALERT_CANCEL`), or `0` when unsupported (Linux/Windows), headless, closed, hidden (not

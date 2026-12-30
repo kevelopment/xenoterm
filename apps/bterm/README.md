@@ -120,6 +120,11 @@ blood build --dev bterm.main -o /tmp/bterm
   `Option+Backspace` deletes a word and `Cmd+Backspace` clears.
 - **Pictures & files (macOS):** drop files, screenshots or pictures on a pane, or paste them with `Cmd+V`. The pane gets
   their paths, which Claude Code and omp turn into attachments. Pictures without a file are saved in the temporary folder.
+- **Close confirmations:** Xenoterm asks before closing anything with a running session, and every such prompt has
+  a "Remember this choice" box. Closing with it ticked turns off that kind of prompt only:
+  `confirm_close_tab = false` for tabs and panes, including the last one, which also closes its window;
+  `confirm_quit = false` for `Cmd+Q`, Quit in the menu and closing a window directly. `confirm_close = false`
+  turns every prompt off. All three are in Settings > Behavior.
 - **Sleep & restore:** `Cmd+Shift+S` (`Ctrl+Shift+S`) stops an idle Claude Code, omp or pi session and
   keeps its tab; opening the tab resumes it. Text typed but not sent is typed back then.
   An agent that works, waits

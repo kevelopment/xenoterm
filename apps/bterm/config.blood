@@ -53,6 +53,10 @@ priv struct BtConfig {
     priv scrollback_lines: u64 = 10000,
     priv shell_integration: bool = true,
     priv confirm_close: bool = true,
+    /// Closing a tab or pane asks; only matters while `confirm_close` is on.
+    priv confirm_close_tab: bool = true,
+    /// Quitting or closing a window asks; only matters while `confirm_close` is on.
+    priv confirm_quit: bool = true,
     priv copy_on_select: bool = false,
     priv clipboard_write: BtClipboardPolicy = .Allow,
     priv bell_visual: bool = true,
@@ -292,6 +296,12 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "confirm_close" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.confirm_close = v
+        },
+        "confirm_close_tab" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.confirm_close_tab = v
+        },
+        "confirm_quit" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.confirm_quit = v
         },
         "copy_on_select" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.copy_on_select = v
@@ -930,6 +940,8 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         scrollback_lines,
         shell_integration,
         confirm_close,
+        confirm_close_tab,
+        confirm_quit,
         copy_on_select,
         clipboard_write,
         bell_visual,
@@ -960,6 +972,8 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         scrollback_lines: d_scrollback_lines,
         shell_integration: d_shell_integration,
         confirm_close: d_confirm_close,
+        confirm_close_tab: d_confirm_close_tab,
+        confirm_quit: d_confirm_quit,
         copy_on_select: d_copy_on_select,
         clipboard_write: d_clipboard_write,
         bell_visual: d_bell_visual,
@@ -1026,6 +1040,12 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || confirm_close != d_confirm_close {
         cfg_push_kv_bool(mut out, "confirm_close", confirm_close)
+    }
+    if include_defaults || confirm_close_tab != d_confirm_close_tab {
+        cfg_push_kv_bool(mut out, "confirm_close_tab", confirm_close_tab)
+    }
+    if include_defaults || confirm_quit != d_confirm_quit {
+        cfg_push_kv_bool(mut out, "confirm_quit", confirm_quit)
     }
     if include_defaults || copy_on_select != d_copy_on_select {
         cfg_push_kv_bool(mut out, "copy_on_select", copy_on_select)

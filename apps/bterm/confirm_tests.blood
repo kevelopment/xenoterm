@@ -67,7 +67,7 @@ test "bt_request_close_pane matches split, single-pane tab, and last-tab window 
         // Remove the second tab so p0 is the sole pane in the sole tab -> CloseWindow.
         let _ = ly_close_tab(mut app.wins[0u64].model.ws, 1u64)
         bt_request_close_pane(mut app, 1u64, p0, mux, 13u64)
-        assert bt_overlay_is_confirm_kind(app.wins[0u64].model.overlay, .CloseWindow)
+        assert bt_overlay_is_confirm_kind(app.wins[0u64].model.overlay, .CloseLastTab)
     }
 }
 
@@ -127,6 +127,199 @@ test "native EV_ALERT checks token, blocks stray overlay input, and preserves qu
         app.wins[0u64].model.overlay = .Confirm { kind: .QuitApp, running_count: 1u64, title: "", native_alert: ui.AlertId.from_raw(44i32) }
         assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.EV_ALERT, 0u32, 44i32, ui.ALERT_CONFIRM), "", mux, 9u64)
         assert app.quitting
+    }
+    }
+}
+
+test "closing asks per confirm_close and the setting for its kind" {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for (master, tabs, quit) in [(true, true, true), (true, false, true), (true, true, false), (false, true, true)] {
+            let .Some(app) = dmtm_bt_app() else { assert false; return }
+            defer bt_consume_app(move app)
+            app.cfg.confirm_close = master
+            app.cfg.confirm_close_tab = tabs
+            app.cfg.confirm_quit = quit
+            app.wins[0u64].model.panes[0u64].running = true
+            app.wins[0u64].model.panes[1u64].running = true
+            let p0 = app.wins[0u64].model.panes[0u64].id
+
+            bt_request_quit(mut app, mux, 1u64)
+            assert bt_overlay_is_confirm_kind(app.wins[0u64].model.overlay, .QuitApp) == (master && quit)
+            assert app.quitting == !(master && quit)
+            app.wins[0u64].model.overlay = .None
+            app.quitting = false
+
+            assert ly_new_tab(mut app.wins[0u64].model.ws) is .Some(_)
+            let tab0 = ly_tab_raw(app.wins[0u64].model.ws.tabs[0u64].id)
+            bt_request_close_pane(mut app, 1u64, p0, mux, 2u64)
+            if master && tabs {
+                assert bt_overlay_is_confirm_kind(app.wins[0u64].model.overlay, .ClosePane(ly_pane_raw(p0)))
+                app.wins[0u64].model.overlay = .None
+                bt_request_close_tab(mut app, 1u64, 0u64, mux, 3u64)
+                assert bt_overlay_is_confirm_kind(app.wins[0u64].model.overlay, .CloseTab(tab0))
+            } else {
+                assert app.wins[0u64].model.overlay is .None
+            }
+            app.wins[0u64].model.overlay = .None
+
+            // Last, because without a prompt this removes the window.
+            bt_request_close_window(mut app, 1u64, mux)
+            if master && quit {
+                assert bt_overlay_is_confirm_kind(app.wins[0u64].model.overlay, .CloseWindow)
+            } else {
+                assert app.wins.len() == 0u64
+            }
+        }
+    }
+}
+
+test "closing the last tab follows the tab setting, alone or beside other windows" {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        // 0: last pane of the last tab (Cmd+W), 1: the last tab (its close button).
+        for (via, others, tabs) in [(0u64, false, true), (0, false, false), (0, true, true), (0, true, false),
+            (1, false, true), (1, false, false), (1, true, true), (1, true, false)] {
+            let .Some(app) = dmtm_bt_app() else { assert false; return }
+            defer bt_consume_app(move app)
+            if others {
+                let .Some(second) = dmtm_bt_multi_win() else { assert false; return }
+                second.model.win_id = 2u64
+                app.wins.push(move second)
+            }
+            let p0 = app.wins[0u64].model.panes[0u64].id
+            let p1 = app.wins[0u64].model.panes[1u64].id
+            bt_close_pane_force(mut app, 1u64, p1, mux, 1u64)
+            app.wins[0u64].model.panes[0u64].running = true
+            app.cfg.confirm_close_tab = tabs
+            // Closing the last tab is a tab close, whatever the quit setting says.
+            app.cfg.confirm_quit = !tabs
+            let before: u64 = app.wins.len()
+            let want: BtConfirmKind = if via == 0 {
+                BtConfirmKind.CloseLastTab
+            } else {
+                BtConfirmKind.CloseTab(ly_tab_raw(app.wins[0u64].model.ws.tabs[0u64].id))
+            }
+
+            if via == 0 {
+                bt_request_close_pane(mut app, 1u64, p0, mux, 2u64)
+            } else {
+                bt_request_close_tab(mut app, 1u64, 0u64, mux, 2u64)
+            }
+            if tabs {
+                assert bt_overlay_is_confirm_kind(app.wins[0u64].model.overlay, want)
+                assert confirm_remember_key(want) == .Some("confirm_close_tab")
+            } else {
+                assert app.wins.len() == before - 1u64
+                assert !bt_any_win_confirming_quit(app.wins.view_of())
+                if others { assert app.wins[0u64].model.overlay is .None }
+            }
+        }
+    }
+}
+
+test "every close prompt offers to remember its own setting" {
+    for kind in [BtConfirmKind.ClosePane(1u64), .CloseTab(1u64), .CloseLastTab] {
+        assert confirm_alert_for(kind, 1u64, "").remember
+        assert confirm_remember_key(kind) == .Some("confirm_close_tab")
+    }
+    for kind in [BtConfirmKind.CloseWindow, .QuitApp] {
+        assert confirm_alert_for(kind, 1u64, "").remember
+        assert confirm_remember_key(kind) == .Some("confirm_quit")
+    }
+    for kind in [BtConfirmKind.ImportGhostty, .ClipboardWrite] {
+        assert !confirm_alert_for(kind, 1u64, "").remember
+        assert confirm_remember_key(kind) is .None
+    }
+    let m = cht_model()
+    m.overlay = .Confirm { kind: .QuitApp, running_count: 1u64, title: "" }
+    let (nodes, bytes) = cht_pack_a11y(m)
+    assert cht_count_role_label(nodes.view_of(), bytes.view_of(), .Switch, "Remember this choice") == 1u64
+    m.overlay = .Confirm { kind: .ClipboardWrite, running_count: 0u64, title: "" }
+    let (cnodes, cbytes) = cht_pack_a11y(m)
+    assert cht_count_role_label(cnodes.view_of(), cbytes.view_of(), .Switch, "Remember this choice") == 0u64
+}
+
+test "the remembered choice is saved on confirm and dropped on cancel" {
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let raw = ly_tab_raw(app.wins[0u64].model.ws.tabs[0u64].id)
+        assert ly_new_tab(mut app.wins[0u64].model.ws) is .Some(_)
+
+        // Drawn dialog: Space ticks the box, then Escape keeps the setting.
+        app.wins[0u64].model.overlay = .Confirm { kind: .CloseTab(raw), running_count: 1u64, title: "zsh" }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_SPACE, 0i32), "", mux, 1u64)
+        assert app.wins[0u64].model.overlay is .Confirm { remember: true, .. }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ESCAPE, 0i32), "", mux, 2u64)
+        assert app.cfg.confirm_close_tab && app.wins[0u64].model.ws.tabs.len() == 2u64
+
+        // Native sheet: a ticked cancel keeps it, a ticked confirm turns it off and closes.
+        app.wins[0u64].model.overlay = .Confirm { kind: .CloseTab(raw), running_count: 1u64, title: "zsh", native_alert: ui.AlertId.from_raw(7i32) }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.EV_ALERT, ui.ALERT_REMEMBERED, 7i32, ui.ALERT_CANCEL), "", mux, 3u64)
+        assert app.cfg.confirm_close_tab && app.wins[0u64].model.ws.tabs.len() == 2u64
+        app.wins[0u64].model.overlay = .Confirm { kind: .CloseTab(raw), running_count: 1u64, title: "zsh", native_alert: ui.AlertId.from_raw(8i32) }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.EV_ALERT, ui.ALERT_REMEMBERED, 8i32, ui.ALERT_CONFIRM), "", mux, 4u64)
+        assert !app.cfg.confirm_close_tab && app.cfg.confirm_close
+        assert app.wins[0u64].model.ws.tabs.len() == 1u64
+    }
+    }
+}
+
+test "each close prompt saves only its own setting, and only when ticked and confirmed" {
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = ciot_temp_dir("remember-close")?
+        defer { let _ = ciot_remove_tree(dir) }
+        let path = cio_join_rel(dir, "config.toml", '/')
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        // Kind: 0 pane, 1 tab, 2 last tab, 3 window, 4 quit. Outcome: 0 ticked and confirmed,
+        // 1 unticked and confirmed, 2 ticked and cancelled.
+        for kind_no in 0u64..5u64 {
+            for outcome in 0u64..3u64 {
+                std.sys.Fs.write(path, std.bytes.of_str("font_size = 14\n"))?
+                let .Some(app) = dmtm_bt_app() else { assert false; return }
+                defer bt_consume_app(move app)
+                let (cfg, store): (BtConfig, BtConfigStore) = cio_load(path)
+                app.cfg = move cfg
+                app.cfg_store = move store
+                let pane: u64 = ly_pane_raw(app.wins[0u64].model.panes[0u64].id)
+                let tab: u64 = ly_tab_raw(app.wins[0u64].model.ws.tabs[0u64].id)
+                let kind: BtConfirmKind = if kind_no == 0u64 {
+                    BtConfirmKind.ClosePane(pane)
+                } else if kind_no == 1u64 {
+                    BtConfirmKind.CloseTab(tab)
+                } else if kind_no == 2u64 {
+                    BtConfirmKind.CloseLastTab
+                } else if kind_no == 3u64 {
+                    BtConfirmKind.CloseWindow
+                } else {
+                    BtConfirmKind.QuitApp
+                }
+                app.wins[0u64].model.overlay = .Confirm { kind, running_count: 1u64, title: "zsh", native_alert: ui.AlertId.from_raw(9i32) }
+                let ticked: u32 = if outcome == 1u64 { 0u32 } else { ui.ALERT_REMEMBERED }
+                let button: i32 = if outcome == 2u64 { ui.ALERT_CANCEL } else { ui.ALERT_CONFIRM }
+                assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.EV_ALERT, ticked, 9i32, button), "", mux, 1u64)
+
+                let remembered: bool = outcome == 0u64
+                let (saved, _): (BtConfig, BtConfigStore) = cio_load(path)
+                assert saved.confirm_close && saved.font_size == 14.0
+                assert saved.confirm_close_tab == !(remembered && kind_no < 3u64)
+                assert saved.confirm_quit == !(remembered && kind_no >= 3u64)
+                if kind_no == 4u64 { assert app.quitting == (outcome != 2u64) }
+                if kind_no == 2u64 || kind_no == 3u64 {
+                    assert (app.wins.len() == 0u64) == (outcome != 2u64)
+                }
+            }
+        }
+    }
     }
     }
 }

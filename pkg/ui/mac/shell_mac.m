@@ -5627,6 +5627,10 @@ uint64_t blood_ui_show_alert(
             NSButton *secondary = [alert addButtonWithTitle:ns_cancel];
             secondary.keyEquivalent = @"\x1b";
         }
+        if ((flags & UI_ALERT_REMEMBER) != 0uLL) {
+            alert.showsSuppressionButton = YES;
+            alert.suppressionButton.title = @"Remember this choice";
+        }
         NSWindow *sheet = alert.window;
 
         bool aborted = false;
@@ -5682,9 +5686,11 @@ uint64_t blood_ui_show_alert(
                         cs->alert_token = 0u;
                         matched = true;
                         int32_t btn = (resp == NSAlertFirstButtonReturn) ? UI_ALERT_CONFIRM : UI_ALERT_CANCEL;
+                        bool remembered = cs->active_alert.showsSuppressionButton
+                            && cs->active_alert.suppressionButton.state == NSControlStateValueOn;
                         inbox_push_alert_locked(cs, (HostEvent){
                             .kind = UI_EV_ALERT,
-                            .mods = 0u,
+                            .mods = remembered ? UI_ALERT_REMEMBERED : 0u,
                             .a = (int32_t)tok,
                             .b = btn,
                             .t_ns = shell_now_ns(cs),

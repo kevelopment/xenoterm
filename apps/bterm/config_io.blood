@@ -182,6 +182,8 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         scrollback_lines: cfg.scrollback_lines,
         shell_integration: cfg.shell_integration,
         confirm_close: cfg.confirm_close,
+        confirm_close_tab: cfg.confirm_close_tab,
+        confirm_quit: cfg.confirm_quit,
         copy_on_select: cfg.copy_on_select,
         clipboard_write: cfg.clipboard_write,
         bell_visual: cfg.bell_visual,

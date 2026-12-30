@@ -174,7 +174,7 @@ int main(void) {
         CHECK(6, show_c(h, "", "", "OK", "", 0uLL) == 0uLL);
         CHECK(7, show_c(h, "T", "", "", "", 0uLL) == 0uLL);
         CHECK(8, show_c(h, "T", "", "OK", "", 3uLL) == 0uLL);
-        CHECK(9, show_c(h, "T", "", "OK", "", 16uLL) == 0uLL);
+        CHECK(9, show_c(h, "T", "", "OK", "", 32uLL) == 0uLL);
         const uint8_t nul_s[3] = { 'a', 0, 'b' };
         const uint8_t bad_utf8[2] = { 0xFFu, 0xFEu };
         CHECK(10, blood_ui_show_alert(h, NULL, 1u, NULL, 0u, (const uint8_t *)"OK", 2u, NULL, 0u, 0u) == 0uLL);
@@ -233,11 +233,14 @@ int main(void) {
         AlertHandler h1 = g_last_handler;
         w.syncEndHandler = h1;
         uint64_t t2 = show_c(h, "Quit?", "1 running", "Quit", "Cancel",
-                             UI_ALERT_STYLE_INFORMATIONAL | UI_ALERT_REPLACE);
+                             UI_ALERT_STYLE_INFORMATIONAL | UI_ALERT_REPLACE | UI_ALERT_REMEMBER);
         CHECK(37, t2 == 2uLL && w.endCalls == 1 && w.lastEndedSheet == sheet1 &&
                   w.lastEndCode == NSModalResponseAbort);
         CHECK(38, g_last_alert.alertStyle == NSAlertStyleInformational &&
                   g_last_alert.buttons[0].hasDestructiveAction == NO);
+        CHECK(90, g_last_alert.showsSuppressionButton &&
+                  g_last_alert.suppressionButton.state == NSControlStateValueOff &&
+                  [g_last_alert.suppressionButton.title isEqualToString:@"Remember this choice"]);
         h1(NSAlertFirstButtonReturn); // late stale callback must be ignored
         CHECK(39, s->inbox_head == s->inbox_tail && !s->alert_pending && s->alert_token == 2u);
 
@@ -262,10 +265,12 @@ int main(void) {
         // 6. Confirm completion delivers UI_EV_ALERT(2, CONFIRM) and clears active sheet.
         AlertHandler h2 = g_last_handler;
         w.activeSheet = nil;
+        g_last_alert.suppressionButton.state = NSControlStateValueOn;
         h2(NSAlertFirstButtonReturn);
         CHECK(41, s->alert_token == 0u && s->alert_sheet == nil && s->active_alert == nil);
         pn = blood_ui_poll(h, 0uLL, out, 4uLL);
         CHECK(42, pn == 1uLL && out[0].kind == UI_EV_ALERT && out[0].a == 2 && out[0].b == UI_ALERT_CONFIRM);
+        CHECK(91, out[0].mods == UI_ALERT_REMEMBERED);
 
         // 7. Token wrap (0x7FFFFFFF -> 1), single-button alert, and saturated-inbox latch.
         s->next_alert_token = 0x7FFFFFFFu;
@@ -415,6 +420,8 @@ test "alert_flags and show_alert_with validate inputs, pack ABI bits, and bound 
     assert ALERT_STYLE_CRITICAL == 2u64
     assert ALERT_FLAG_DESTRUCTIVE == 4u64
     assert ALERT_FLAG_REPLACE == 8u64
+    assert ALERT_FLAG_REMEMBER == 16u64
+    assert alert_flags(ui.Alert { title: "T", remember: true }) == 16u64
 
     let styles: [(ui.Alert.Style, u64); 3] = [
         (.Warning, 0u64),

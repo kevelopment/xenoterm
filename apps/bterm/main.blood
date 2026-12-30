@@ -3849,7 +3849,7 @@ priv fn confirm_alert_for(kind: BtConfirmKind, running_count: u64, title: str) -
     // matching native macOS terminals (AppKit strips Return when hasDestructiveAction is set).
     let action: ui.Alert.Action = match kind {
         .ImportGhostty => .Destructive,
-        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp | .ClipboardWrite => .Default,
+        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .CloseLastTab | .QuitApp | .ClipboardWrite => .Default,
     }
     ui.Alert {
         title: confirm_heading(kind),
@@ -3858,6 +3858,7 @@ priv fn confirm_alert_for(kind: BtConfirmKind, running_count: u64, title: str) -
         cancel: .Some("Cancel"),
         style: .Warning,
         action,
+        remember: confirm_remember_key(kind) is .Some(_),
     }
 }
 
@@ -3900,20 +3901,29 @@ priv fn present_confirm(
     app.wins[wi].model.dirty = true
 }
 
+/// `confirm_close` is the master switch; each kind of close has its own setting under it.
+priv fn bt_close_tab_asks(cfg: BtConfig) -> bool {
+    cfg.confirm_close && cfg.confirm_close_tab
+}
+
+priv fn bt_quit_asks(cfg: BtConfig) -> bool {
+    cfg.confirm_close && cfg.confirm_quit
+}
+
 priv fn bt_request_close_pane(
     mut app: BtApp,
     win_id: u64,
     pane_id: PaneId,
     mux: view BtMux,
     now_ns: u64,
-) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log, std.sys.Fs } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     if ly_find_pane(app.wins[wi].model.ws, pane_id) is .Some(loc) {
         if ly_pane_count(app.wins[wi].model.ws.tabs[loc.tab_idx]) <= 1u64 {
             if app.wins[wi].model.ws.tabs.len() > 1u64 {
                 bt_request_close_tab(mut app, win_id, loc.tab_idx, mux, now_ns)
             } else {
-                bt_request_close_window(mut app, win_id, mux)
+                bt_close_window_or_ask(mut app, win_id, .CloseLastTab, bt_close_tab_asks(app.cfg), mux)
             }
             return
         }
@@ -3922,7 +3932,7 @@ priv fn bt_request_close_pane(
     let title: str = ""
     if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) is .Some(pi) {
         let is_running: bool = app.wins[wi].model.panes[pi].running && !app.wins[wi].model.panes[pi].exited_banner
-        if app.cfg.confirm_close && is_running {
+        if bt_close_tab_asks(app.cfg) && is_running {
             need_confirm = true
             title = app.wins[wi].model.panes[pi].title.clone()
         }
@@ -3946,7 +3956,7 @@ priv fn bt_request_close_tab(
         return
     }
     let running: u64 = bt_count_running_in_tab(app.wins[wi].model, tab_idx)
-    if app.cfg.confirm_close && running > 0u64 {
+    if bt_close_tab_asks(app.cfg) && running > 0u64 {
         let tab_raw: u64 = ly_tab_raw(app.wins[wi].model.ws.tabs[tab_idx].id)
         let title: str = bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[tab_idx], tab_idx)
         present_confirm(mut app, wi, BtConfirmKind.CloseTab(tab_raw), running, move title)
@@ -3959,13 +3969,27 @@ priv fn bt_request_close_window(
     mut app: BtApp,
     win_id: u64,
     mux: view BtMux,
-) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs } {
+    bt_close_window_or_ask(mut app, win_id, .CloseWindow, bt_quit_asks(app.cfg), mux)
+}
+
+priv fn bt_close_window_or_ask(
+    mut app: BtApp,
+    win_id: u64,
+    kind: BtConfirmKind,
+    asks: bool,
+    mux: view BtMux,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let running: u64 = bt_count_running_in_win(app.wins[wi].model)
-    if app.cfg.confirm_close && running > 0u64 {
+    if asks && running > 0u64 {
         let title: str = app.wins[wi].model.native_title.clone()
-        present_confirm(mut app, wi, BtConfirmKind.CloseWindow, running, move title)
+        present_confirm(mut app, wi, kind, running, move title)
     } else {
+        // A silenced prompt keeps the tabs for the next start, like confirming it does.
+        if app.cfg.confirm_close && running > 0u64 {
+            ag_save_last(mut app)
+        }
         bt_close_window_force(mut app, win_id, mux)
     }
 }
@@ -4009,7 +4033,7 @@ priv fn bt_request_quit(
         return
     }
     let running: u64 = bt_count_running_all(app.wins.view_of())
-    if !app.cfg.confirm_close || running == 0u64 {
+    if !bt_quit_asks(app.cfg) || running == 0u64 {
         app.quitting = true
         return
     }
@@ -5303,6 +5327,25 @@ priv fn bt_handle_msg(
             bt_persist_field(mut app, win_id, "confirm_close", raw, false, now_ns)
             bt_apply_config_all(mut app, mux, now_ns, false)
         }
+        .ToggleConfirmQuit => {
+            if !app.cfg.confirm_close { return }
+            app.cfg.confirm_quit = !app.cfg.confirm_quit
+            let raw: str = if app.cfg.confirm_quit { "true" } else { "false" }
+            bt_persist_field(mut app, win_id, "confirm_quit", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleConfirmCloseTab => {
+            if !app.cfg.confirm_close { return }
+            app.cfg.confirm_close_tab = !app.cfg.confirm_close_tab
+            let raw: str = if app.cfg.confirm_close_tab { "true" } else { "false" }
+            bt_persist_field(mut app, win_id, "confirm_close_tab", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleConfirmRemember => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_toggle_confirm_remember(mut app.wins[wi].model)
+            }
+        }
         .ToggleBellVisual => {
             app.cfg.bell_visual = !app.cfg.bell_visual
             let raw: str = if app.cfg.bell_visual { "true" } else { "false" }
@@ -5408,15 +5451,25 @@ priv fn bt_handle_msg(
             }
         }
         .ConfirmAccept => {
+            let remembered: Option<str> = .None
             let kind_opt: Option<BtConfirmKind> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
                 app.wins[wi].model.dirty = true
                 match move prev {
-                    .Confirm { kind, .. } => .Some(kind),
+                    .Confirm { kind, remember: ticked, .. } => {
+                        if ticked { remembered = confirm_remember_key(kind) }
+                        .Some(kind)
+                    }
                     _ => .None,
                 }
             } else {
                 .None
+            }
+            // Saved before anything closes, so quitting cannot lose it.
+            if remembered is .Some(key) {
+                if key == "confirm_quit" { app.cfg.confirm_quit = false } else { app.cfg.confirm_close_tab = false }
+                bt_persist_field(mut app, win_id, key, "false", false, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, false)
             }
             if kind_opt is .Some(kind) {
                 match kind {
@@ -5434,7 +5487,7 @@ priv fn bt_handle_msg(
                             }
                         }
                     }
-                    .CloseWindow => {
+                    .CloseWindow | .CloseLastTab => {
                         ag_save_last(mut app)
                         bt_close_window_force(mut app, win_id, mux)
                     }
@@ -5476,13 +5529,23 @@ priv fn bt_handle_msg(
                         .ClipboardWrite => {
                             app.wins[wi].pending_clipboard = ""
                         }
-                        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp => {}
+                        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .CloseLastTab | .QuitApp => {}
                     }
                 }
                 app.wins[wi].model.dirty = true
             }
         }
     }
+}
+
+priv fn bt_toggle_confirm_remember(mut m: BtWinModel) {
+    let prev: BtOverlay = std.mem.replace(mut m.overlay, BtOverlay.None)
+    m.overlay = match move prev {
+        .Confirm { kind, running_count, title, native_alert, remember } =>
+            BtOverlay.Confirm { kind, running_count, title: move title, native_alert, remember: !remember && confirm_remember_key(kind) is .Some(_) },
+        other => move other,
+    }
+    m.dirty = true
 }
 
 priv fn bt_drain_win_msgs(
@@ -5836,6 +5899,8 @@ priv fn bt_handle_overlay_event(
                 bt_handle_msg(mut app, win_id, BtMsg.ConfirmCancel, mux, now_ns)
             } else if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 {
                 bt_handle_msg(mut app, win_id, BtMsg.ConfirmAccept, mux, now_ns)
+            } else if ev.a == ui.engine.HOST_KEY_SPACE && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 {
+                bt_handle_msg(mut app, win_id, BtMsg.ToggleConfirmRemember, mux, now_ns)
             }
         }
         return
@@ -5928,6 +5993,7 @@ priv fn bt_handle_host_event(
     }
     if ev.kind == ui.EV_ALERT {
         if overlay_native_alert(app.wins[wi].model.overlay) is .Some(id) && ui.AlertId.from_raw(ev.a) == .Some(id) {
+            if ev.mods == ui.ALERT_REMEMBERED { bt_toggle_confirm_remember(mut app.wins[wi].model) }
             let msg: BtMsg = if ev.b == ui.ALERT_CONFIRM { .ConfirmAccept } else { .ConfirmCancel }
             bt_handle_msg(mut app, win_id, msg, mux, now_ns)
             return true
