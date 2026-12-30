@@ -1,0 +1,214 @@
+/// Sidebar, notification and conversation index contracts, without a window, PTY or home folder.
+namespace bterm
+
+priv fn sbt_model(tabs: u64) -> BtWinModel {
+    let m = cht_model()
+    m.sidebar_w = 240.0
+    m.top_inset = 28.0
+    for i in 0..tabs {
+        let pid = if i == 0 { m.ws.tabs[0].focused } else { ly_new_tab(mut m.ws).unwrap_or(PaneId { raw: 0 }) }
+        let p = cht_pane(pid)
+        p.title = "✳ Task ${i}"
+        p.cwd = "/home/repo${i}"
+        m.panes.push(move p)
+    }
+    m
+}
+
+priv fn sbt_conv(id: str, title: str, cwd: str, text: str) -> SsConv {
+    SsConv { agent: .Claude, id: id.clone(), modified_s: 100, size: 1, cwd: cwd.clone(), title: title.clone(), path: "/x/${id}", text: text.clone() }
+}
+
+test "agent status marks are split from titles and ordinary titles stay whole" {
+    let check = [
+        ("✳ Fix login", SbState.Idle, "Fix login"),
+        ("◐ Fix login", SbState.Working, "Fix login"),
+        ("⠸ Fix login", SbState.Working, "Fix login"),
+        ("π ⠙ HOME: Add scene", SbState.Working, "HOME: Add scene"),
+        ("π > HOME: Add scene", SbState.Idle, "HOME: Add scene"),
+        ("π - repo", SbState.Idle, "repo"),
+        ("> not an agent", SbState.None, "> not an agent"),
+        ("πlain", SbState.None, "πlain"),
+        ("zsh", SbState.None, "zsh"),
+        ("", SbState.None, ""),
+        ("✳", SbState.Idle, "✳"),
+    ]
+    for c in check {
+        let (state, title) = sb_title_state(c.0)
+        assert state == c.1
+        assert title == c.2
+    }
+}
+
+test "the sidebar narrows the terminal, hides in narrow and quick windows, and owns its pointer area" {
+    let m = sbt_model(2)
+    assert bt_sidebar_w(m) == 240.0
+    let bounds = bt_ws_bounds(m)
+    assert bounds.x == 240.0 && bounds.w == m.win_w - 240.0
+    assert bt_in_chrome(m, 100.0, 300.0) && !bt_in_chrome(m, 300.0, 300.0) && bt_in_chrome(m, 300.0, 5.0)
+    assert sb_on_grip(m, 238.0, 300.0) && !sb_on_grip(m, 238.0, 5.0) && !sb_on_grip(m, 260.0, 300.0)
+    m.win_w = 460.0
+    assert bt_sidebar_w(m) == 0.0 && bt_ws_bounds(m).x == 0.0
+    m.win_w = 860.0
+    m.is_quick = true
+    assert bt_sidebar_w(m) == 0.0
+}
+
+test "row windows keep the selection visible and never run past the end" {
+    assert sb_window_start(5, 10, 3, 4) == 0
+    assert sb_window_start(100, 10, 0, 9) == 0
+    assert sb_window_start(100, 10, 0, 10) == 1
+    assert sb_window_start(100, 10, 50, 20) == 20
+    assert sb_window_start(100, 10, 95, 99) == 90
+}
+
+test "the tab list follows the active tab and scrolls within its bounds" {
+    let m = sbt_model(100)
+    sb_follow_active(mut m)
+    let fit = sb_fit(m)
+    assert m.sb_top == 100 - fit
+    sb_scroll(mut m, -1000)
+    assert m.sb_top == 0
+    // Scrolling away from the active tab holds until the active tab changes.
+    sb_follow_active(mut m)
+    assert m.sb_top == 0
+    sb_scroll(mut m, 1000)
+    assert m.sb_top == 100 - fit
+    assert ly_select_tab(mut m.ws, 0)
+    sb_follow_active(mut m)
+    assert m.sb_top == 0
+}
+
+test "notifications count once per burst, skip the tab being looked at, and clear when seen" {
+    let m = sbt_model(2)
+    let back = m.panes[0].id
+    let front = m.panes[1].id
+    bt_alert_pane(mut m, front, 1000000000)
+    assert sb_alert_total(m) == 0
+    bt_alert_pane(mut m, back, 1000000000)
+    bt_alert_pane(mut m, back, 1500000000)
+    assert m.ws.tabs[0].alerts == 1
+    bt_alert_pane(mut m, back, 9000000000)
+    assert m.ws.tabs[0].alerts == 2
+    m.is_focused = false
+    bt_alert_pane(mut m, front, 9000000000)
+    assert sb_alert_total(m) == 3
+    assert ly_select_tab(mut m.ws, 0)
+    assert m.ws.tabs[0].alerts == 0
+    assert sb_badge_text(7) == "7" && sb_badge_text(120) == "99+"
+}
+
+test "search covers open tabs and saved conversations and hides conversations that are already open" {
+    let m = sbt_model(2)
+    m.convs.push(sbt_conv("a", "Fix eclipse", "/home/orbit", "make the sweep elliptical"))
+    m.convs.push(sbt_conv("b", "Task 1 again", "/home/other", ""))
+    sb_refresh_hits(mut m, "")
+    assert m.sb_hits.len() == 4
+    sb_refresh_hits(mut m, "TASK 1")
+    assert m.sb_hits.len() == 2 && m.sb_hits[1] == .Conv(1)
+    sb_refresh_hits(mut m, "orbit sweep")
+    assert m.sb_hits.len() == 1 && m.sb_hits[0] == .Conv(0)
+    m.panes[0].conv_id = "a"
+    sb_refresh_hits(mut m, "orbit sweep")
+    assert m.sb_hits.len() == 0
+}
+
+test "sidebar tabs and results are labelled buttons that select, close and pick" {
+    let m = sbt_model(3)
+    m.panes[1].title = "◐ Task 1"
+    m.ws.tabs[0].alerts = 2
+    let (nodes, bytes) = cht_pack_a11y(m)
+    assert cht_has_selectable_button(nodes.view_of(), bytes.view_of(), "Task 0, idle, 2 new", false)
+    assert cht_has_selectable_button(nodes.view_of(), bytes.view_of(), "Task 1, working", false)
+    assert cht_has_selectable_button(nodes.view_of(), bytes.view_of(), "Task 2, idle", true)
+    assert cht_count_unlabeled_buttons(nodes.view_of()) == 0
+    m.convs.push(sbt_conv("a", "Fix eclipse", "/home/orbit", ""))
+    m.sb_now_s = 7300
+    sb_refresh_hits(mut m, "eclipse")
+    m.overlay = .Search { query: "eclipse", selected: 0 }
+    let (hits, hit_bytes) = cht_pack_a11y(m)
+    assert cht_has_selectable_button(hits.view_of(), hit_bytes.view_of(), "Fix eclipse, Claude · orbit · 2h", true)
+}
+
+test "resume commands only accept plain ids" {
+    assert ss_resume_command(.Claude, "ab-12_C") == .Some("claude --resume ab-12_C")
+    assert ss_resume_command(.Omp, "x1") == .Some("omp --resume x1")
+    assert ss_resume_command(.Pi, "x1") == .Some("pi --session x1")
+    for bad in ["", "-x", "a b", "a;rm", "$(x)", "a\n", "../x", "é"] { assert ss_resume_command(.Claude, bad) is .None }
+}
+
+test "index lines survive a round trip" {
+    let out = std.bytes.Bytes.new()
+    ss_render_conv(mut out, sbt_conv("id1", "Título", "/a b", "some prompt"))
+    let text = out.into_str_lossy()
+    let line = text[0..text.len() - 1].clone()
+    let .Some(c) = ss_parse_conv(line) else { assert false; return }
+    assert c.id == "id1" && c.title == "Título" && c.cwd == "/a b" && c.text == "some prompt" && c.modified_s == 100
+    assert ss_parse_conv("claude\tid") is .None
+    assert ss_one_line("  a\n\tb\x1b  c ", 100) == "a b c"
+    assert ss_one_line("éé", 3) == "é"
+}
+
+priv fn sbt_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "the indexer reads all three agents, skips noise and reuses unchanged files" {
+    provide { std.sys.MemFs } {
+        let made = try {
+            std.sys.Fs.make_dir_all("/h/.claude/projects/p")?
+            std.sys.Fs.make_dir_all("/h/.omp/agent/sessions/p")?
+            std.sys.Fs.make_dir_all("/h/.pi/agent/sessions/p")?
+            let noise = std.text.concat("{\"type\":\"user\",\"message\":{\"content\":\"", std.text.repeat("x", SS_CHUNK_BYTES + 10))
+            sbt_write("/h/.claude/projects/p/c1.jsonl", "{\"type\":\"user\",\"cwd\":\"/w\",\"isMeta\":true,\"message\":{\"content\":\"meta\"}}\n${noise}\"}}\n{\"type\":\"user\",\"cwd\":\"/w\",\"message\":{\"role\":\"user\",\"content\":\"<command-name>/x\"}}\n{\"type\":\"user\",\"cwd\":\"/w\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"fix the\\nbug\"}]}}\n{\"type\":\"ai-title\",\"aiTitle\":\"Bug fix\"}\n{\"type\":\"custom-title\",\"customTitle\":\"Mine\"}\n{\"type\":\"ai-title\",\"aiTitle\":\"Later\"}\n{\"half")?
+            sbt_write("/h/.claude/projects/p/empty.jsonl", "{\"type\":\"ai-title\",\"aiTitle\":\"Nobody typed\"}\n")?
+            sbt_write("/h/.claude/projects/p/agent-1.jsonl", "{\"type\":\"user\",\"message\":{\"content\":\"sub\"}}\n")?
+            sbt_write("/h/.omp/agent/sessions/p/o.jsonl", "{\"type\":\"title\",\"title\":\"Scene\"}\n{\"type\":\"session\",\"id\":\"o1\",\"cwd\":\"/o\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"add scenes\"}]}}\n")?
+            sbt_write("/h/.pi/agent/sessions/p/q.jsonl", "{\"type\":\"session\",\"id\":\"p1\",\"cwd\":\"/p\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"plain prompt\"}}\n")?
+            true
+        } catch { _ => false }
+        assert made
+        let convs = ss_build("/h", [])
+        assert convs.len() == 3
+        for c in convs.view_of() {
+            match c.agent {
+                .Claude => { assert c.id == "c1" && c.title == "Mine" && c.cwd == "/w" && c.text == "fix the bug" }
+                .Omp => { assert c.id == "o1" && c.title == "Scene" && c.cwd == "/o" && c.text == "add scenes" }
+                .Pi => { assert c.id == "p1" && c.title == "plain prompt" && c.cwd == "/p" }
+            }
+        }
+        // An entry with the same time and size is trusted without reading the file again.
+        let marked: Vec<SsConv> = []
+        for c in move convs { marked.push(SsConv { title: "cached", ..move c }) }
+        let again = ss_build("/h", move marked)
+        assert again.len() == 3
+        for c in again.view_of() { assert c.title == "cached" }
+    }
+}
+
+test "the sidebar runs the full window height and the glass style leaves the terminal opaque" {
+    let m = sbt_model(2)
+    m.platform = .MacOs
+    m.cfg.sidebar_glass = false
+    let root = ui.key("bt_root")
+    {
+        let (scene, _) = open_scene(m, 256, .Dark)
+        defer scene.close()
+        let .Some(edge) = scene.rect_of(root.child("bt_sidebar").child("edge")) else { assert false; return }
+        assert edge.y == 0.0 && edge.h == m.win_h
+        let .Some(bar) = scene.rect_of(root.child("bt_main").child("bt_bar_wrap")) else { assert false; return }
+        assert bar.x == 240.0 && bar.w == m.win_w - 240.0
+        let .Some(field) = scene.rect_of(root.child("bt_sidebar").child("body").child("search_slot")) else { assert false; return }
+        assert field.y == bt_chrome_bar_height(m)
+    }
+    assert bt_tab_style(m.cfg) == .Sidebar
+    m.cfg.sidebar_glass = true
+    assert bt_tab_style(m.cfg) == .Glass && sb_is_glass(m.cfg, .MacOs) && !sb_is_glass(m.cfg, .Other)
+    let (scene, shell) = open_scene(m, 256, .Dark)
+    defer scene.close()
+    assert fill_alpha_at(shell, ui.Rect.new(0.0, 0.0, 240.0, m.win_h)) == SB_GLASS_ALPHA
+    assert fill_alpha_at(shell, ui.Rect.new(240.0, 0.0, m.win_w - 240.0, bt_chrome_bar_height(m))) == 1.0
+    assert fill_alpha_at(shell, ui.Rect.new(0.0, 0.0, m.win_w, m.win_h)) == 0.0
+    m.cfg.vertical_tabs = false
+    assert bt_tab_style(m.cfg) == .Top && !sb_is_glass(m.cfg, .MacOs)
+}

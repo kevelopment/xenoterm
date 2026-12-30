@@ -7,7 +7,7 @@ priv const LY_MIN_RATIO: f32 = 0.1
 priv const LY_MAX_RATIO: f32 = 0.9
 priv const LY_DEFAULT_RATIO: f32 = 0.5
 priv const LY_MAX_PANES_PER_TAB: u64 = 64u64
-priv const LY_MAX_TABS: u64 = 64u64
+priv const LY_MAX_TABS: u64 = 128u64
 priv const LY_NO_NODE: u64 = std.u64.MAX
 
 @derive(Copy, Eq, Hash, Show)
@@ -75,6 +75,9 @@ priv struct LyTab {
     priv zoomed: Option<PaneId>,
     priv title: Option<str>,
     priv unread: bool,
+    /// Notifications since the tab was last looked at.
+    priv alerts: u64 = 0,
+    priv last_alert_ns: u64 = 0,
     priv mru_seq: u64,
 }
 
@@ -328,6 +331,7 @@ priv fn ly_remove_tab_and_select_mru(mut ws: LyWorkspace, idx: u64) -> Option<Ly
         }
         ws.active = best_idx
         ws.tabs[best_idx].unread = false
+        ws.tabs[best_idx].alerts = 0
     } else if idx < ws.active {
         ws.active -= 1u64
     }
@@ -502,6 +506,7 @@ priv fn ly_select_tab(mut ws: LyWorkspace, idx: u64) -> bool {
     let seq: u64 = ly_alloc_seq(mut ws)
     ws.active = idx
     ws.tabs[idx].unread = false
+    ws.tabs[idx].alerts = 0
     ws.tabs[idx].mru_seq = seq
     true
 }
@@ -580,6 +585,22 @@ priv fn ly_set_unread(mut ws: LyWorkspace, pane: PaneId, unread: bool) -> bool {
         return true
     }
     ws.tabs[tab_idx].unread = false
+    ws.tabs[tab_idx].alerts = 0
+    true
+}
+
+/// Agents often ring the bell, post a notification and change their title for one event.
+priv const LY_ALERT_MERGE_NS: u64 = 3000000000
+
+/// Counts a notification for the tab of `pane`. Signals close together count once.
+priv fn ly_alert(mut ws: LyWorkspace, pane: PaneId, now_ns: u64) -> bool {
+    let .Some(found) = ly_find_pane(ws, pane) else { return false }
+    let ti = found.tab_idx
+    let last = ws.tabs[ti].last_alert_ns
+    let merged = last > 0 && now_ns >= last && now_ns - last < LY_ALERT_MERGE_NS
+    ws.tabs[ti].last_alert_ns = now_ns
+    if merged && ws.tabs[ti].alerts > 0 { return false }
+    ws.tabs[ti].alerts += 1
     true
 }
 
@@ -694,6 +715,7 @@ priv fn ly_focus_pane(mut ws: LyWorkspace, pane: PaneId) -> bool {
     }
     ws.tabs[tab_idx].focused = pane
     ws.tabs[tab_idx].unread = false
+    ws.tabs[tab_idx].alerts = 0
     ws.tabs[tab_idx].mru_seq = seq
     true
 }

@@ -1,0 +1,411 @@
+/// Conversation index for Claude Code, omp and pi (`namespace bterm`).
+///
+/// `bterm --index-sessions` runs as a short-lived child process, so the memory it needs to read
+/// large transcripts is returned to the system when it exits. It writes one tab-separated line per
+/// conversation to `sessions.tsv` and reuses the lines of files that have not changed. The app only
+/// holds the index while the search is open. Transcripts are never modified.
+namespace bterm
+
+priv const SS_CHUNK_BYTES: u64 = 1048576
+/// Longer transcript lines hold tool output or images, never a typed prompt.
+priv const SS_MAX_LINE_BYTES: u64 = 262144
+/// Bytes of a line searched for its record type.
+priv const SS_HEAD_BYTES: u64 = 600
+priv const SS_PROMPT_BYTES: u64 = 400
+priv const SS_TEXT_BYTES: u64 = 8192
+priv const SS_TITLE_BYTES: u64 = 160
+priv const SS_MAX_INDEX_BYTES: u64 = 67108864
+priv const SS_MAX_HITS: u64 = 100
+
+@derive(Copy, Eq, Show)
+priv enum SsAgent { Claude, Omp, Pi }
+
+/// One saved conversation.
+priv struct SsConv {
+    agent: SsAgent,
+    id: str,
+    modified_s: u64,
+    size: u64,
+    cwd: str,
+    title: str,
+    path: str,
+    /// The start of every prompt the user typed, on one line.
+    text: str,
+}
+
+priv struct SsDraft {
+    id: str,
+    cwd: str,
+    title: str,
+    custom_title: bool,
+    text: std.bytes.Bytes,
+    first_prompt: str,
+}
+
+priv fn ss_agent_key(a: SsAgent) -> str {
+    match a { .Claude => "claude", .Omp => "omp", .Pi => "pi" }
+}
+
+priv fn ss_agent_label(a: SsAgent) -> str {
+    match a { .Claude => "Claude", .Omp => "omp", .Pi => "pi" }
+}
+
+priv fn ss_parse_agent(s: str) -> Option<SsAgent> {
+    match s {
+        "claude" => .Some(.Claude),
+        "omp" => .Some(.Omp),
+        "pi" => .Some(.Pi),
+        _ => .None,
+    }
+}
+
+/// Ids are typed into a shell, so anything but `[A-Za-z0-9_-]` is rejected, and so is a leading dash.
+priv fn ss_valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 || id.byte(0) == '-' { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = std.text.is_ascii_lower(std.text.ascii_lower(b)) || std.text.is_ascii_digit(b) || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The command that reopens a conversation, or `.None` for an id that is unsafe to type.
+priv fn ss_resume_command(agent: SsAgent, id: str) -> Option<str> {
+    if !ss_valid_id(id) { return .None }
+    .Some(match agent {
+        .Claude => "claude --resume ${id}",
+        .Omp => "omp --resume ${id}",
+        .Pi => "pi --session ${id}",
+    })
+}
+
+/// Appends at most `max` bytes of `s` on one line: whitespace and control bytes collapse to a space.
+priv fn ss_push_line(mut out: std.bytes.Bytes, s: str, max: u64) {
+    let end = if s.len() > max { s.floor_char_boundary(max) } else { s.len() }
+    let gap = false
+    let any = false
+    for i in 0..end {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 {
+            gap = any
+        } else {
+            if gap { out.push_byte(32) }
+            gap = false
+            any = true
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn ss_one_line(s: str, max: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if s.len() < max { s.len() } else { max })
+    ss_push_line(mut out, s, max)
+    out.into_str_lossy()
+}
+
+priv fn ss_has(line: [u8], limit: u64, needle: str) -> bool {
+    let end = if line.len() < limit { line.len() } else { limit }
+    let raw = std.bytes.of_str(needle)
+    if raw.len() > end { return false }
+    std.bytes.find(line, 0, end, raw.view_of()) < end
+}
+
+priv fn ss_add_prompt(mut d: SsDraft, prompt: str) {
+    let clean = ss_one_line(prompt, SS_PROMPT_BYTES)
+    // Slash commands, reminders and tool notices are stored as user messages that start with a tag.
+    if clean.is_empty() || clean.starts_with("<") || clean.starts_with("Caveat:") { return }
+    if d.first_prompt.is_empty() { d.first_prompt = clean.clone() }
+    if d.text.len() + clean.len() + 1 <= SS_TEXT_BYTES {
+        if d.text.len() > 0 { d.text.push_byte(32) }
+        d.text.push_str(clean)
+    }
+}
+
+priv fn ss_add_content(mut d: SsDraft, content: std.json.Cursor) fails { std.json.Bad } {
+    match content.kind()? {
+        .Str => ss_add_prompt(mut d, content.as_str()?),
+        .Array => {
+            let parts = content
+            while parts.next_elem()? is .Some(part) {
+                if part.str_or("type", "")? == "text" {
+                    ss_add_prompt(mut d, part.str_or("text", "")?)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ss_read_line(mut d: SsDraft, agent: SsAgent, line: [u8]) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    match agent {
+        .Claude => {
+            if ss_has(line, SS_HEAD_BYTES, "\"type\":\"user\"") {
+                if d.cwd.is_empty() { d.cwd = c.str_or("cwd", "")? }
+                if c.bool_or("isMeta", false)? || c.bool_or("isSidechain", false)? { return }
+                if c.opt_field("message")? is .Some(msg) {
+                    if msg.opt_field("content")? is .Some(content) { ss_add_content(mut d, content)? }
+                }
+            } else if ss_has(line, 64, "\"type\":\"custom-title\"") {
+                let t = c.str_or("customTitle", "")?
+                if !t.is_empty() {
+                    d.title = move t
+                    d.custom_title = true
+                }
+            } else if !d.custom_title && ss_has(line, 64, "\"type\":\"ai-title\"") {
+                let t = c.str_or("aiTitle", "")?
+                if !t.is_empty() { d.title = move t }
+            }
+        }
+        .Omp | .Pi => {
+            if ss_has(line, 32, "\"type\":\"message\"") {
+                if !ss_has(line, SS_HEAD_BYTES, "\"role\":\"user\"") { return }
+                if c.opt_field("message")? is .Some(msg) {
+                    if msg.str_or("role", "")? != "user" { return }
+                    if msg.opt_field("content")? is .Some(content) { ss_add_content(mut d, content)? }
+                }
+            } else if ss_has(line, 32, "\"type\":\"session\"") {
+                d.id = c.str_or("id", "")?
+                d.cwd = c.str_or("cwd", "")?
+            } else if ss_has(line, 32, "\"type\":\"title\"") {
+                let t = c.str_or("title", "")?
+                if !t.is_empty() { d.title = move t }
+            } else if ss_has(line, 32, "\"type\":\"session_info\"") {
+                let t = c.str_or("name", "")?
+                if !t.is_empty() { d.title = move t }
+            }
+        }
+    }
+}
+
+/// Feeds one line, skipping lines that are not valid JSON (the last one can be half written).
+priv fn ss_feed_line(mut d: SsDraft, agent: SsAgent, line: [u8]) {
+    if line.len() < 2 || line.len() > SS_MAX_LINE_BYTES { return }
+    let _ = try { ss_read_line(mut d, agent, line)?; true } catch { _ => false }
+}
+
+priv fn ss_scan_file(agent: SsAgent, path: str, size: u64, mut d: SsDraft) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let carry = std.bytes.Bytes.new()
+    let skipping = false
+    let at: u64 = 0
+    while at < size {
+        let want = if size - at < SS_CHUNK_BYTES { size - at } else { SS_CHUNK_BYTES }
+        let chunk = std.sys.Fs.read_exact_at(fd, at, want)?
+        at += want
+        let data = chunk.view_of()
+        let start: u64 = 0
+        while start < data.len() {
+            let nl = std.bytes.find_byte(data, start, data.len(), '\n')
+            let ended = nl < data.len()
+            if skipping {
+                skipping = !ended
+            } else if carry.len() + (nl - start) > SS_MAX_LINE_BYTES {
+                carry.clear()
+                skipping = !ended
+            } else if !ended {
+                carry.push_bytes(data[start..nl])
+            } else if carry.len() > 0 {
+                carry.push_bytes(data[start..nl])
+                ss_feed_line(mut d, agent, carry.view_of())
+                carry.clear()
+            } else {
+                ss_feed_line(mut d, agent, data[start..nl])
+            }
+            start = nl + 1
+        }
+    }
+    if carry.len() > 0 { ss_feed_line(mut d, agent, carry.view_of()) }
+}
+
+priv fn ss_render_conv(mut out: std.bytes.Bytes, c: SsConv) {
+    out.push_str(ss_agent_key(c.agent))
+    out.push_byte(9)
+    out.push_str(c.id)
+    out.push_byte(9)
+    out.push_u64(c.modified_s)
+    out.push_byte(9)
+    out.push_u64(c.size)
+    for field in [c.cwd.clone(), c.title.clone(), c.path.clone(), c.text.clone()] {
+        out.push_byte(9)
+        out.push_str(field)
+    }
+    out.push_byte(10)
+}
+
+priv fn ss_parse_u64(s: str) -> u64 {
+    try { std.text.parse_u64(s)? } catch { _ => 0 }
+}
+
+priv fn ss_parse_conv(line: str) -> Option<SsConv> {
+    let f = line.split("\t")
+    if f.len() != 8 { return .None }
+    let .Some(agent) = ss_parse_agent(f[0]) else { return .None }
+    if !ss_valid_id(f[1]) { return .None }
+    .Some(SsConv {
+        agent, id: f[1].clone(), modified_s: ss_parse_u64(f[2]), size: ss_parse_u64(f[3]),
+        cwd: f[4].clone(), title: f[5].clone(), path: f[6].clone(), text: f[7].clone(),
+    })
+}
+
+priv fn ss_index_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+    .Some(if std.os.target() is .MacOs { "${home}/Library/Caches/bterm" } else { "${home}/.cache/bterm" })
+}
+
+priv fn ss_index_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = ss_index_dir() else { return .None }
+    .Some("${dir}/sessions.tsv")
+}
+
+priv fn ss_load_index(path: str) -> Vec<SsConv> needs { std.sys.Fs } {
+    let out: Vec<SsConv> = []
+    let raw: std.bytes.Bytes = try { std.sys.Fs.read_regular_bounded(path, SS_MAX_INDEX_BYTES)? } catch { _ => return move out }
+    let text = raw.into_str_lossy()
+    for line in text.lines() {
+        if ss_parse_conv(line) is .Some(c) { out.push(move c) }
+    }
+    out
+}
+
+/// Modification time of the index in nanoseconds, or 0 when there is none.
+priv fn ss_index_stamp(path: str) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.modified.ns } catch { _ => 0 }
+}
+
+priv fn ss_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { _ => Vec.new<std.sys.DirEntry>() }
+}
+
+priv fn ss_scan_root(agent: SsAgent, root: str, old: Map<str, SsConv>, mut out: Vec<SsConv>) needs { std.sys.Fs } {
+    for folder in ss_list(root) {
+        if !(folder.kind is .Dir) { continue }
+        let dir = "${root}/${folder.name}"
+        for f in ss_list(dir) {
+            if !f.name.ends_with(".jsonl") || f.name.starts_with("agent-") { continue }
+            let path = "${dir}/${f.name}"
+            let .Some(st) = (try { Option.Some(std.sys.Fs.stat(path)?) } catch { _ => .None }) else { continue }
+            let modified_s = if st.modified.ns > 0 { (st.modified.ns / 1000000000).to_u64() } else { 0 }
+            if old.get_view(path) is .Some(prev) {
+                if prev.modified_s == modified_s && prev.size == st.len {
+                    out.push(SsConv {
+                        agent: prev.agent, id: prev.id.clone(), modified_s, size: prev.size, cwd: prev.cwd.clone(),
+                        title: prev.title.clone(), path, text: prev.text.clone(),
+                    })
+                    continue
+                }
+            }
+            let stem = f.name[0..f.name.len() - 6]
+            let d = SsDraft {
+                id: if agent is .Claude { stem.clone() } else { "" }, cwd: "", title: "", custom_title: false,
+                text: std.bytes.Bytes.new(), first_prompt: "",
+            }
+            let read = try { ss_scan_file(agent, path, st.len, mut d)?; true } catch { _ => false }
+            // A session nobody typed in has nothing to come back to.
+            if !read || d.first_prompt.is_empty() || !ss_valid_id(d.id) { continue }
+            let title = ss_one_line(if d.title.is_empty() { d.first_prompt } else { d.title }, SS_TITLE_BYTES)
+            out.push(SsConv {
+                agent, id: d.id.clone(), modified_s, size: st.len, cwd: ss_one_line(d.cwd, 4096),
+                title, path, text: d.text.into_str_lossy(),
+            })
+        }
+    }
+}
+
+/// Builds the index for the agents below `home`, newest conversation first.
+priv fn ss_build(home: str, move previous: Vec<SsConv>) -> Vec<SsConv> needs { std.sys.Fs } {
+    let old: Map<str, SsConv> = Map.new<str, SsConv>()
+    for c in move previous {
+        let key = c.path.clone()
+        old.insert(move key, move c)
+    }
+    let out: Vec<SsConv> = []
+    ss_scan_root(.Claude, "${home}/.claude/projects", old, mut out)
+    ss_scan_root(.Omp, "${home}/.omp/agent/sessions", old, mut out)
+    ss_scan_root(.Pi, "${home}/.pi/agent/sessions", old, mut out)
+    out.sort_by { a, b => b.modified_s.cmp(a.modified_s) }
+    out
+}
+
+/// Entry point of `bterm --index-sessions`.
+priv fn ss_index_main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return 1 }
+    let .Some(dir) = ss_index_dir() else { return 1 }
+    let path = "${dir}/sessions.tsv"
+    let convs = ss_build(home, ss_load_index(path))
+    let out = std.bytes.Bytes.new()
+    for c in convs.view_of() { ss_render_conv(mut out, c) }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        // The index repeats prompts, so only its owner may read it.
+        let f = std.sys.AtomicFile.create(path, 0o600)?
+        let written = try { f.write_all(out.view_of())?; true } catch { _ => false }
+        if !written {
+            std.sys.AtomicFile.abort(move f)
+            return 1
+        }
+        std.sys.AtomicFile.commit(move f)?
+        0
+    } catch {
+        _ => 1,
+    }
+}
+
+priv fn ss_contains(hay: str, word: str) -> bool {
+    try { std.text.find_fold_from(hay, word, 0)?; true } catch { _ => false }
+}
+
+/// Whether every word occurs in the title, folder or text, ignoring ASCII case.
+priv fn ss_matches(words: [str], title: str, cwd: str, text: str) -> bool {
+    for w in words {
+        if !ss_contains(title, w) && !ss_contains(cwd, w) && !ss_contains(text, w) { return false }
+    }
+    true
+}
+
+priv fn ss_words(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in query.split(" ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+/// Indexes of the newest conversations matching `query`: title, folder and prompts are searched.
+priv fn ss_filter(convs: [SsConv], query: str) -> Vec<u64> {
+    let words = ss_words(query)
+    let out: Vec<u64> = []
+    for i in 0..convs.len() {
+        if out.len() >= SS_MAX_HITS { break }
+        if ss_matches(words.view_of(), convs[i].title, convs[i].cwd, convs[i].text) { out.push(i) }
+    }
+    out
+}
+
+/// Compact age such as `5m`, `3h` or `12d`.
+priv fn ss_age(now_s: u64, then_s: u64) -> str {
+    let d = if now_s > then_s { now_s - then_s } else { 0 }
+    if d < 60 { return "now" }
+    if d < 3600 { return "${d / 60}m" }
+    if d < 86400 { return "${d / 3600}h" }
+    "${d / 86400}d"
+}
+
+/// Pid recorded for a Claude session that is still registered as running.
+priv fn ss_claude_pid(home: str, id: str) -> Option<u64> needs { std.sys.Fs } {
+    let dir = "${home}/.claude/sessions"
+    for f in ss_list(dir) {
+        if !f.name.ends_with(".json") { continue }
+        let hit: Option<u64> = try {
+            let raw = std.sys.Fs.read_regular_bounded("${dir}/${f.name}", 65536)?
+            let c = std.json.Cursor.new(raw.view_of())
+            if c.str_or("sessionId", "")? == id { Option.Some(c.u64_or("pid", 0)?) } else { .None }
+        } catch {
+            _ => .None,
+        }
+        if hit is .Some(pid) && pid > 0 { return .Some(pid) }
+    }
+    .None
+}

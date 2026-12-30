@@ -158,10 +158,16 @@ priv enum BtConfirmKind {
     ClipboardWrite,
 }
 
+/// Where the tabs are shown.
+@derive(Copy, Eq, Show)
+priv enum BtTabStyle { Top, Sidebar, Glass }
+
 @derive(Eq, Show)
 priv enum BtOverlay {
     None,
     Palette { query: str, selected: u64 },
+    /// Conversation search, typed into the sidebar.
+    Search { query: str, selected: u64 },
     Settings { tab: BtSettingsTab, theme_filter: Option<bool> = .None },
     Confirm { kind: BtConfirmKind, running_count: u64, title: str, native_alert: Option<ui.AlertId> = .None },
 }
@@ -173,6 +179,9 @@ priv enum BtMsg {
     NewTab,
     OpenSettings,
     OpenPalette,
+    OpenSearch,
+    SearchPick(u64),
+    SetTabStyle(BtTabStyle),
     CloseOverlay,
     SettingsTab(BtSettingsTab),
     PickTheme(u64),
@@ -223,6 +232,8 @@ priv struct BtPaneEntry {
     is_remote: bool,
     notif_buf: Vec<DmNotifPending>,
     a11y_tracker: DmA11yTracker,
+    /// Saved conversation this pane was opened for.
+    priv conv_id: str = "",
     priv progress: Option<PaneProgress> = .None,
     priv pointer_cursor: Option<ui.PointerCursor> = .None,
 }
@@ -255,6 +266,17 @@ priv struct BtWinModel {
     pending_msgs: Vec<BtMsg>,
     /// Trailing width in logical points reserved for host-drawn Windows 11 caption buttons (`0.0` elsewhere).
     priv caption_right_inset: f32 = 0.0,
+    /// Requested sidebar width, 0 for the horizontal tab bar. `bt_sidebar_w` gives the drawn width.
+    priv sidebar_w: f32 = 0.0,
+    /// First tab row drawn, and the active tab, tab count and row capacity it was chosen for.
+    priv sb_top: u64 = 0,
+    priv sb_seen: Option<(u64, u64, u64)> = .None,
+    /// Saved conversations, held only while the search is open.
+    priv convs: Vec<SsConv> = [],
+    priv sb_hits: Vec<SbHit> = [],
+    priv sb_stamp: i64 = 0,
+    priv sb_indexing: bool = false,
+    priv sb_now_s: u64 = 0,
 }
 
 /// Compact theme snapshot carried across chrome draw helpers.
@@ -321,7 +343,7 @@ priv fn bt_win_titlebar_hit_rects(m: BtWinModel, scene: ui.Scene<BtMsg>) -> (f32
     }
     let root = ui.key("bt_root")
     match m.overlay {
-        .None => {
+        .None | .Search { .. } => {
             let bar_h = bt_chrome_bar_height(m)
             let bar_id = root.child("bt_main").child("bt_bar_wrap").child("bt_bar")
             if m.ws.tabs.len() > 1u64 {
@@ -340,7 +362,7 @@ priv fn bt_win_titlebar_hit_rects(m: BtWinModel, scene: ui.Scene<BtMsg>) -> (f32
                 .Palette { .. } => "bt_pal_overlay",
                 .Settings { .. } => "bt_set_overlay",
                 .Confirm { .. } => "bt_cfm_overlay",
-                .None => "",
+                .None | .Search { .. } => "",
             }
             let card_id = root.child(ov_key).child("anchor").child("shadow").child("card")
             if scene.rect_of(card_id) is .Some(r) {
@@ -1054,12 +1076,17 @@ priv fn width_known(m: BtWinModel) -> bool {
     std.f32.is_finite(m.win_w) && m.win_w > 0.0
 }
 
+/// Width of the top bar, which ends where the sidebar begins.
+priv fn bar_width(m: BtWinModel) -> f32 {
+    m.win_w - bt_sidebar_w(m)
+}
+
 priv fn bar_metrics(m: BtWinModel) -> BarMetrics {
     let right_cap = ch_has_right_caption(m)
     let pill_height: f32 = if m.is_quick || right_cap { 28.0 } else { 32.0 }
-    let compact = width_known(m) && m.win_w < BAR_COMPACT_WIDTH_PT
+    let compact = width_known(m) && bar_width(m) < BAR_COMPACT_WIDTH_PT
     let buttons: f32 = if compact { 1.0 } else { 3.0 }
-    let left_padding = if !right_cap && m.top_inset > 0.0 && !m.is_quick {
+    let left_padding = if !right_cap && m.top_inset > 0.0 && !m.is_quick && bt_sidebar_w(m) <= 0.0 {
         TRAFFIC_LIGHT_PADDING_PT
     } else {
         CH_BAR_PAD_PT
@@ -1069,7 +1096,7 @@ priv fn bar_metrics(m: BtWinModel) -> BarMetrics {
     } else {
         CH_BAR_PAD_PT
     }
-    let drag_gap = if right_cap && width_known(m) && m.win_w >= 480.0 {
+    let drag_gap = if right_cap && width_known(m) && bar_width(m) >= 480.0 {
         BT_WIN_DRAG_GAP_PT
     } else {
         BAR_GAP_PT
@@ -1124,8 +1151,8 @@ priv fn ch_draw_bar_actions(mut v: ui.View<BtMsg>, pal: ChPalette, bar: BarMetri
 /// Single-tab title, optically centered across the full window width using symmetric side guards
 /// that clear both the traffic lights and the trailing action cluster.
 priv fn draw_bar_title(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v: ui.View<BtMsg>) {
-    let raw_label: str = if m.ws.tabs.len() == 1u64 {
-        bt_tab_label(m, m.ws.tabs[0u64], 0u64)
+    let raw_label: str = if m.ws.active < m.ws.tabs.len() {
+        bt_tab_label(m, m.ws.tabs[m.ws.active], m.ws.active)
     } else {
         dm_DEFAULT_TITLE.clone()
     }
@@ -1135,7 +1162,7 @@ priv fn draw_bar_title(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v: ui
         // Left-align on Windows so the title matches native Win11 chrome and stays legible beside
         // the wide trailing caption-button strip, leaving the open middle for window dragging.
         let lead_pad: f32 = 4.0
-        let room = m.win_w - bar.left_padding - lead_pad - right_used - BAR_GAP_PT
+        let room = bar_width(m) - bar.left_padding - lead_pad - right_used - BAR_GAP_PT
         let shown: str = if !known {
             raw_label
         } else if room >= dm_TITLE_CHAR_EST_PT * 4.0 {
@@ -1157,7 +1184,7 @@ priv fn draw_bar_title(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v: ui
         return
     }
     let guard = std.f32.max(bar.left_padding, right_used) + BAR_GAP_PT
-    let room = m.win_w - 2.0 * guard
+    let room = bar_width(m) - 2.0 * guard
     let shown: str = if !known {
         raw_label
     } else if room >= dm_TITLE_CHAR_EST_PT * 4.0 {
@@ -1191,7 +1218,8 @@ priv fn shows_split(m: BtWinModel) -> bool {
 }
 
 priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View<BtMsg>) {
-    let tab_count: u64 = m.ws.tabs.len()
+    // With the sidebar open the bar shows the active tab the way it shows a single tab.
+    let tab_count: u64 = if bt_sidebar_w(m) > 0.0 { 1 } else { m.ws.tabs.len() }
     let bar = bar_metrics(m)
     v.stack("bt_bar_wrap", ui.Box {
         w: .Fill, h: .Fixed { pt: bar_h },
@@ -1218,9 +1246,9 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
         }
         v.col("bt_bar_bottom", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
             v.decorative()
-            if tab_count == 1 {
-                if tab_progress(m, m.ws.tabs[0]) is .Some(prog) {
-                    draw_progress_bar(mut v, "bt_bar_prog", ui.Color.clear(), progress_color(pal, prog.state), prog, m.win_w)
+            if tab_count == 1 && m.ws.active < m.ws.tabs.len() {
+                if tab_progress(m, m.ws.tabs[m.ws.active]) is .Some(prog) {
+                    draw_progress_bar(mut v, "bt_bar_prog", ui.Color.clear(), progress_color(pal, prog.state), prog, bar_width(m))
                 }
             }
             // Split dividers need an edge to land on; a single pane flows into the bar.
@@ -1818,6 +1846,8 @@ priv fn ch_command_symbol(action: BtAction) -> str {
         .ToggleZoom => "arrow.up.left.and.arrow.down.right",
         .NewWindow => "macwindow.badge.plus",
         .ToggleQuickTerminal => "terminal",
+        .ToggleSidebar => "sidebar.left",
+        .SearchConversations => "magnifyingglass",
         .QuitApp => "power",
         .OpenSettings => "gearshape",
         .ReloadConfig => "arrow.clockwise",
@@ -2741,6 +2771,16 @@ priv fn draw_window_settings(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg
     v.col("window", ui.Box.col(6.0)) { mut v =>
         ch_section_label(mut v, pal, "Window")
         v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            let style = bt_tab_style(m.cfg)
+            let styles: Vec<SegOption> = [
+                SegOption { label: "Top", selected: style == .Top, msg: .SetTabStyle(.Top) },
+                SegOption { label: "Sidebar", selected: style == .Sidebar, msg: .SetTabStyle(.Sidebar) },
+            ]
+            if m.platform is .MacOs {
+                styles.push(SegOption { label: "Glass sidebar", selected: style == .Glass, msg: .SetTabStyle(.Glass) })
+            }
+            ch_settings_segments(mut v, "tab_style", pal, "Tab bar", styles.view_of())
+            ch_inset_divider(mut v, "before_opacity", pal)
             ch_settings_slider(mut v, "opacity", pal, "Background opacity",
                 m.cfg.background_opacity, .Background)
             ch_inset_divider(mut v, "before_glass", pal)
@@ -2776,8 +2816,8 @@ priv fn bt_settings_appearance(
         }
         return
     }
-    // Window group: 16 pt heading + 6 pt gap + 3 x 40 pt rows + 2 x 0.5 pt dividers = 143 pt.
-    let preview_h = std.f32.max(160.0, height - 159.0)
+    // Window group: 16 pt heading + 6 pt gap + 4 x 40 pt rows + 3 x 0.5 pt dividers = 183.5 pt.
+    let preview_h = std.f32.max(160.0, height - 199.5)
     v.row("appearance", ui.Box { h: .Fixed { pt: height }, gap: 16.0 }) { mut v =>
         draw_theme_list(mut v, pal, wants_dark, current, .Fixed { pt: SETTINGS_LIST_WIDTH_PT }, .Fill)
         v.col("detail", ui.Box.col(16.0)) { mut v =>
@@ -3498,19 +3538,20 @@ priv fn bt_draw_confirm(
 /// Renders the complete window tree: root background, chrome bar, split panes, bell flash,
 /// non-blocking toast/config pills, and any active modal overlay.
 priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
+    let side_w: f32 = bt_sidebar_w(m)
     let pal: ChPalette = ChPalette {
         bg: m.theme.bg,
         is_dark: m.is_dark,
         focused: m.is_focused,
-        translucent: bt_effective_bg_alpha(m.cfg) < 1.0,
+        translucent: bt_effective_bg_alpha(m.cfg) < 1.0 || side_w > 0.0 && sb_is_glass(m.cfg, m.platform),
     }
     let bar_h: f32 = bt_chrome_bar_height(m)
-    let avail_w: f32 = if std.f32.is_finite(m.win_w) && m.win_w > 0.0 { m.win_w } else { 0.0 }
+    let avail_w: f32 = if std.f32.is_finite(m.win_w) && m.win_w > side_w { m.win_w - side_w } else { 0.0 }
     let avail_h: f32 = if std.f32.is_finite(m.win_h) && m.win_h > bar_h { m.win_h - bar_h } else { 0.0 }
     // Translucent regions paint their own ground. Filling the root too would double its opacity.
     let root_background: Option<ui.Color> = if pal.translucent { .None } else { .Some(ch_bg(pal, 1.0)) }
     v.stack("bt_root", ui.Box { style: v.style(ui.Style { bg: root_background, clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
-        v.col("bt_main", ui.Box.fill()) { mut v =>
+        v.col("bt_main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: side_w, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             if bar_h > 0.0 {
                 bt_draw_tab_bar(m, pal, bar_h, mut v)
             }
@@ -3533,9 +3574,11 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
                 }
             }
         }
+        // Beside the bar as well, so its edge runs the full height of the window.
+        if side_w > 0.0 { bt_draw_sidebar(m, pal, side_w, bar_h, mut v) }
         bt_draw_toasts(m, pal, bar_h, mut v)
         match m.overlay {
-            .None => {}
+            .None | .Search { .. } => {}
             .Palette { query, selected } => bt_draw_palette(m, pal, query, selected, mut v),
             .Settings { tab, .. } => bt_draw_settings(m, pal, tab, mut v),
             .Confirm { kind, running_count, title, native_alert } => {

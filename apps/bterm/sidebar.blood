@@ -1,0 +1,380 @@
+/// Vertical tab sidebar and conversation search (`namespace bterm`).
+/// Pure layout, title parsing and drawing. `main.blood` owns the files, processes and input.
+namespace bterm
+
+priv const SB_ROW_PT: f32 = 44.0
+priv const SB_SEARCH_PT: f32 = 44.0
+priv const SB_PAD_PT: f32 = 8.0
+/// How much of the terminal's background tints the glass. Lower shows more of the desktop.
+priv const SB_GLASS_ALPHA: f32 = 0.5
+priv const SB_MIN_W_PT: f32 = 160.0
+priv const SB_MAX_W_PT: f32 = 480.0
+/// Width the terminal always keeps. A window too narrow for both hides the sidebar.
+priv const SB_MIN_TERMINAL_PT: f32 = 240.0
+/// Half width of the strip that resizes the sidebar.
+priv const SB_GRIP_PT: f32 = 4.0
+
+/// What a program says about itself in its terminal title.
+@derive(Copy, Eq, Show)
+priv enum SbState { None, Idle, Working }
+
+/// One search result: an open tab by its stable raw id, or an index into the loaded conversations.
+@derive(Copy, Eq, Show)
+priv enum SbHit { Tab(u64), Conv(u64) }
+
+/// Width in points the sidebar takes from the left of the window, 0 when it is hidden.
+priv fn bt_sidebar_w(m: BtWinModel) -> f32 {
+    if m.is_quick || !(m.sidebar_w > 0.0) || !width_known(m) { return 0.0 }
+    let w = ch_clamp_f32(m.sidebar_w, SB_MIN_W_PT, SB_MAX_W_PT)
+    if m.win_w < w + SB_MIN_TERMINAL_PT { 0.0 } else { std.f32.floor(w) }
+}
+
+priv fn bt_tab_style(cfg: BtConfig) -> BtTabStyle {
+    if !cfg.vertical_tabs { .Top } else if cfg.sidebar_glass { .Glass } else { .Sidebar }
+}
+
+/// Whether the sidebar shows the blurred desktop, which needs a backdrop only macOS provides here.
+priv fn sb_is_glass(cfg: BtConfig, platform: ui.terminal.HostPlatform) -> bool {
+    bt_tab_style(cfg) == .Glass && platform is .MacOs
+}
+
+/// Whether a point is over the top bar or the sidebar instead of a terminal.
+priv fn bt_in_chrome(m: BtWinModel, x: f32, y: f32) -> bool {
+    y < bt_chrome_bar_height(m) || x < bt_sidebar_w(m)
+}
+
+priv fn sb_on_grip(m: BtWinModel, x: f32, y: f32) -> bool {
+    let w = bt_sidebar_w(m)
+    w > 0.0 && y >= bt_chrome_bar_height(m) && x >= w - SB_GRIP_PT && x < w + SB_GRIP_PT
+}
+
+/// Rows that fit below the search field, never less than one.
+priv fn sb_fit(m: BtWinModel) -> u64 {
+    let room = m.win_h - bt_chrome_bar_height(m) - SB_SEARCH_PT - SB_PAD_PT
+    if !std.f32.is_finite(room) || room < SB_ROW_PT { return 1 }
+    (room / SB_ROW_PT).to_u64()
+}
+
+/// First row to draw so that `selected` is visible in a list of `count` rows.
+priv fn sb_window_start(count: u64, fit: u64, top: u64, selected: u64) -> u64 {
+    if count <= fit { return 0 }
+    let start = if selected < top {
+        selected
+    } else if selected >= top + fit {
+        selected + 1 - fit
+    } else {
+        top
+    }
+    if start > count - fit { count - fit } else { start }
+}
+
+/// Splits the status mark that Claude Code, omp and pi put in front of their titles from the title.
+/// Claude Code uses `✳` at rest and a turning circle or braille spinner at work. omp and pi put `π`
+/// first and a braille spinner after it at work.
+priv fn sb_title_state(title: str) -> (SbState, str) {
+    let state: SbState = .None
+    let rest = title.trim()
+    loop {
+        if rest.is_empty() { break }
+        let d = std.text.decode_char(rest, 0)
+        let c: u32 = d.c
+        let next: SbState = if c == 0x03C0 {
+            .Idle
+        } else if c >= 0x2800 && c <= 0x28FF || c >= 0x25D0 && c <= 0x25D3 {
+            .Working
+        } else if c >= 0x2722 && c <= 0x273D {
+            .Idle
+        } else if state != .None && (c == '>' || c == '-') {
+            state
+        } else {
+            break
+        }
+        let len = d.len
+        // The mark only counts as one when a space follows it.
+        if len < rest.len() && rest.byte(len) != ' ' { break }
+        state = next
+        rest = rest[len..rest.len()].trim().clone()
+    }
+    if rest.is_empty() { (state, title.clone()) } else { (state, rest.clone()) }
+}
+
+/// Folder shown under a title.
+priv fn sb_folder(m: BtWinModel, cwd: str) -> str {
+    ch_sanitize_title(bt_short_cwd(cwd, m.home))
+}
+
+priv fn sb_tab_cwd(m: BtWinModel, tab: LyTab) -> str {
+    match bt_find_pane_idx(m.panes.view_of(), tab.focused) {
+        .Some(pi) => m.panes[pi].cwd.clone(),
+        .None => "",
+    }
+}
+
+/// Recomputes the results: open tabs first, then saved conversations that are not open here.
+priv fn sb_refresh_hits(mut m: BtWinModel, query: str) {
+    let words = ss_words(query)
+    let hits: Vec<SbHit> = []
+    for i in 0..m.ws.tabs.len() {
+        let label = bt_tab_label(m, m.ws.tabs[i], i)
+        let cwd = sb_tab_cwd(m, m.ws.tabs[i])
+        if ss_matches(words.view_of(), label, cwd, "") { hits.push(.Tab(ly_tab_raw(m.ws.tabs[i].id))) }
+    }
+    for i in ss_filter(m.convs.view_of(), query) {
+        let is_open = false
+        for p in 0..m.panes.len() {
+            if m.panes[p].conv_id == m.convs[i].id { is_open = true }
+        }
+        if !is_open { hits.push(.Conv(i)) }
+    }
+    m.sb_hits = move hits
+}
+
+/// Keeps the active tab in view after it changes and the scroll position inside the list.
+priv fn sb_follow_active(mut m: BtWinModel) {
+    let count = m.ws.tabs.len()
+    if count == 0 || m.ws.active >= count { return }
+    let id = ly_tab_raw(m.ws.tabs[m.ws.active].id)
+    let fit = sb_fit(m)
+    if m.sb_seen != .Some((id, count, fit)) {
+        m.sb_seen = .Some((id, count, fit))
+        m.sb_top = sb_window_start(count, fit, m.sb_top, m.ws.active)
+    }
+}
+
+/// Moves the tab list by whole rows.
+priv fn sb_scroll(mut m: BtWinModel, rows: i64) {
+    let count = m.ws.tabs.len()
+    let fit = sb_fit(m)
+    let max = if count > fit { count - fit } else { 0 }
+    let next = m.sb_top.to_i64() + rows
+    m.sb_top = if next < 0 { 0 } else if next.to_u64() > max { max } else { next.to_u64() }
+}
+
+/// Unseen notifications in every tab of `m`.
+priv fn sb_alert_total(m: BtWinModel) -> u64 {
+    let n: u64 = 0
+    for i in 0..m.ws.tabs.len() { n += m.ws.tabs[i].alerts }
+    n
+}
+
+priv fn sb_badge_text(n: u64) -> str {
+    if n > 99 { "99+" } else { "${n}" }
+}
+
+priv fn sb_draw_badge(mut v: ui.View<BtMsg>, pal: ChPalette, n: u64) {
+    let text = sb_badge_text(n)
+    v.row("badge", ui.Box {
+        w: .Fixed { pt: 11.0 + 6.5 * text.len().to_f32() }, h: .Fixed { pt: 17.0 }, align: .Center, justify: .Center,
+        style: v.style(ui.Style { bg: .Some(ch_accent_fill(pal)), corners: .Capsule }),
+    }) { mut v =>
+        v.decorative()
+        v.text("n", text, ch_text_style(mut v, ch_white(1.0), 10.5, ui.FACE_SEMIBOLD))
+    }
+}
+
+/// Leading status mark: amber while an agent works, quiet at rest, a terminal for everything else.
+priv fn sb_draw_mark(mut v: ui.View<BtMsg>, look: SbLook, state: SbState) {
+    v.row("mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        match state {
+            .Working => ch_dot(mut v, "dot", 8.0, look.working),
+            .Idle => ch_dot(mut v, "dot", 8.0, look.idle.with_alpha(0.7)),
+            .None => ch_symbol(mut v, "terminal", 16.0, 11.0, look.quiet),
+        }
+    }
+}
+
+priv fn sb_draw_labels(mut v: ui.View<BtMsg>, look: SbLook, title: str, detail: str, strong: bool, room: f32) {
+    let chars = (std.f32.max(14.0, room) / 6.6).to_u64()
+    v.col("labels", ui.Box { w: .Fill, gap: 5.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.text_box("title", ch_truncate_utf8(title, chars), .Fill, .Hug, ch_text_style(mut v,
+            if strong { look.title } else { look.quiet }, 12.5, if strong { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
+        if !detail.is_empty() {
+            v.text_box("detail", ch_truncate_utf8(detail, chars), .Fill, .Hug,
+                ch_text_style(mut v, look.quiet, 11.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+/// Sidebar colors, all derived from the active terminal theme.
+@derive(Copy)
+priv struct SbLook {
+    glass: bool,
+    ground: ui.Color,
+    title: ui.Color,
+    quiet: ui.Color,
+    accent: ui.Color,
+    working: ui.Color,
+    idle: ui.Color,
+    /// Theme foreground, laid over the ground in thin veils for rows, the field and the edge.
+    veil: ui.Color,
+}
+
+priv fn sb_look(m: BtWinModel, pal: ChPalette) -> SbLook {
+    let glass = sb_is_glass(m.cfg, m.platform)
+    let blue = ui.terminal.srgb_to_ui(m.theme.ansi[4], 1.0)
+    let fg = ui.terminal.srgb_to_ui(m.theme.fg, 1.0)
+    let alpha = if glass { SB_GLASS_ALPHA } else { bt_effective_bg_alpha(m.cfg) }
+    SbLook {
+        glass,
+        // A little of the theme's blue keeps near-white and near-black themes from reading as gray.
+        ground: ui.Color.over_srgb(ch_bg(pal, 1.0), blue, if pal.is_dark { 0.05 } else { 0.08 }).with_alpha(alpha),
+        // Half chrome ink, so themes with a faint foreground stay legible.
+        title: ui.Color.over_srgb(ch_ink(pal), fg, 0.5),
+        quiet: ui.Color.over_srgb(ch_quiet(pal), fg, 0.35),
+        accent: ui.terminal.srgb_to_ui(m.theme.link_color, 1.0),
+        working: ui.terminal.srgb_to_ui(m.theme.ansi[3], 1.0),
+        idle: ui.terminal.srgb_to_ui(m.theme.ansi[2], 1.0),
+        veil: fg,
+    }
+}
+
+/// Row fills that let the ground, and any glass under it, show through.
+priv fn sb_row_fills(look: SbLook, selected: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(if selected { look.veil.with_alpha(0.12) } else { ui.Color.clear() }),
+        hover_bg: .Some(look.veil.with_alpha(if selected { 0.15 } else { 0.06 })),
+        pressed_bg: .Some(look.veil.with_alpha(0.18)),
+    }
+}
+
+priv fn sb_row_box(mut v: ui.View<BtMsg>, look: SbLook, selected: bool) -> ui.Box {
+    ui.Box {
+        w: .Fill, h: .Fixed { pt: SB_ROW_PT }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0),
+        style: v.style(ui.Style {
+            corners: .Squircle, radius: 8.0, clip_children: true,
+            ..sb_row_fills(look, selected)
+        }),
+    }
+}
+
+priv fn sb_draw_tab(m: BtWinModel, pal: ChPalette, look: SbLook, i: u64, width: f32, mut v: ui.View<BtMsg>) {
+    let is_active = i == m.ws.active
+    let hovered = v.hover_within(v.scope_id().index(i))
+    let (state, title) = sb_title_state(bt_tab_label(m, m.ws.tabs[i], i))
+    let alerts = m.ws.tabs[i].alerts
+    let folder = sb_folder(m, sb_tab_cwd(m, m.ws.tabs[i]))
+    let status = match state { .Working => ", working", .Idle => ", idle", .None => "" }
+    v.row_ix(i, sb_row_box(mut v, look, is_active)) { mut v =>
+        v.on_click(BtMsg.SelectTab(i))
+        v.describe(ch_selection(is_active), "")
+        v.describe_label(if alerts > 0 { "${title}${status}, ${alerts} new" } else { "${title}${status}" })
+        sb_draw_mark(mut v, look, state)
+        sb_draw_labels(mut v, look, title, folder, is_active || alerts > 0, width - 84.0)
+        if hovered {
+            ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", .CloseTab(i), 20.0, 9.0, ch_bg(pal, 1.0), ch_quiet(pal))
+        } else if alerts > 0 {
+            sb_draw_badge(mut v, pal, alerts)
+        } else if m.ws.tabs[i].unread && state != .Working {
+            ch_dot(mut v, "unread", 5.0, look.quiet)
+        }
+    }
+}
+
+priv fn sb_draw_hit(m: BtWinModel, look: SbLook, i: u64, selected: bool, width: f32, mut v: ui.View<BtMsg>) {
+    v.row_ix(i, sb_row_box(mut v, look, selected)) { mut v =>
+        v.on_click(BtMsg.SearchPick(i))
+        v.describe(ch_selection(selected), "")
+        match m.sb_hits[i] {
+            .Tab(raw) => {
+                if bt_find_tab_by_raw(m.ws.tabs.view_of(), raw) is .Some(ti) {
+                    let (state, title) = sb_title_state(bt_tab_label(m, m.ws.tabs[ti], ti))
+                    v.describe_label("${title}, open")
+                    sb_draw_mark(mut v, look, state)
+                    sb_draw_labels(mut v, look, title, "Open · ${sb_folder(m, sb_tab_cwd(m, m.ws.tabs[ti]))}", true, width - 56.0)
+                }
+            }
+            .Conv(ci) => {
+                if ci < m.convs.len() {
+                    let title = ch_sanitize_title(m.convs[ci].title)
+                    let detail = "${ss_agent_label(m.convs[ci].agent)} · ${sb_folder(m, m.convs[ci].cwd)} · ${ss_age(m.sb_now_s, m.convs[ci].modified_s)}"
+                    v.describe_label("${title}, ${detail}")
+                    v.row("mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        ch_symbol(mut v, "clock.arrow.circlepath", 16.0, 11.0, look.quiet)
+                    }
+                    sb_draw_labels(mut v, look, title, detail, selected, width - 56.0)
+                }
+            }
+        }
+    }
+}
+
+priv fn sb_draw_search(mut v: ui.View<BtMsg>, look: SbLook, query: Option<str>, width: f32) {
+    v.row("search_slot", ui.Box { w: .Fill, h: .Fixed { pt: SB_SEARCH_PT }, align: .Center, pad: ui.Insets.xy(SB_PAD_PT, 0.0) }) { mut v =>
+        v.row("search", ui.Box {
+            w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0),
+            style: v.style(ui.Style {
+                bg: .Some(look.veil.with_alpha(0.06)), corners: .Squircle, radius: 8.0, clip_children: true,
+                border: .Some(if query is .Some(_) { look.accent.with_alpha(0.7) } else { look.veil.with_alpha(0.10) }), border_w: HAIRLINE_PT,
+            }),
+        }) { mut v =>
+            v.on_click(BtMsg.OpenSearch)
+            v.describe_label("Search Conversations")
+            ch_symbol(mut v, "magnifyingglass", 14.0, 11.5, look.quiet)
+            let typed: str = match query { .Some(q) => q.clone(), .None => "" }
+            if !typed.is_empty() {
+                let chars = (std.f32.max(14.0, width - 64.0) / 7.0).to_u64()
+                v.text("query", ui.tokens.fit(typed, chars, .Left), ch_text_style(mut v, look.title, 12.5, ui.FACE_REGULAR))
+            }
+            if query is .Some(_) {
+                v.rect("caret", ui.Box {
+                    w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 14.0 },
+                    style: v.style(ui.Style { bg: .Some(look.accent), corners: .Capsule }),
+                })
+                v.decorative()
+            }
+            if typed.is_empty() {
+                v.text("placeholder", "Search conversations", ch_text_style(mut v, look.quiet, 12.5, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+/// Draws the sidebar over the full window height. `top` is left free for the window buttons.
+priv fn bt_draw_sidebar(m: BtWinModel, pal: ChPalette, width: f32, top: f32, mut v: ui.View<BtMsg>) {
+    let look = sb_look(m, pal)
+    let search: Option<(str, u64)> = match m.overlay {
+        .Search { query, selected } => .Some((query.clone(), selected)),
+        _ => .None,
+    }
+    v.row("bt_sidebar", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: v.style(ui.Style { bg: .Some(look.ground), clip_children: true }) }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if top > 0.0 { v.spacer("top", .Fill, .Fixed { pt: top }) }
+            sb_draw_search(mut v, look, match search { .Some((q, _)) => .Some(q.clone()), .None => .None }, width)
+            v.col("rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(SB_PAD_PT, 0.0) }) { mut v =>
+                let fit = sb_fit(m)
+                match search {
+                    .None => {
+                        let count = m.ws.tabs.len()
+                        let start = if m.sb_top < count { m.sb_top } else { 0 }
+                        let end = if start + fit < count { start + fit } else { count }
+                        for i in start..end { sb_draw_tab(m, pal, look, i, width, mut v) }
+                    }
+                    .Some((query, selected)) => {
+                        let count = m.sb_hits.len()
+                        // The last row is kept for the indexing note.
+                        let room = if m.sb_indexing && fit > 1 { fit - 1 } else { fit }
+                        let start = sb_window_start(count, room, 0, selected)
+                        let end = if start + room < count { start + room } else { count }
+                        for i in start..end { sb_draw_hit(m, look, i, i == selected, width, mut v) }
+                        let note = if m.sb_indexing {
+                            "Indexing conversations…"
+                        } else if count == 0 {
+                            if query.is_empty() { "No conversations yet" } else { "No matches" }
+                        } else {
+                            ""
+                        }
+                        if !note.is_empty() {
+                            v.row("note", ui.Box { w: .Fill, h: .Fixed { pt: SB_ROW_PT }, align: .Center, justify: .Center }) { mut v =>
+                                v.text("text", note, ch_text_style(mut v, look.quiet, 12.0, ui.FACE_REGULAR))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.rect("edge", ui.Box { w: .Fixed { pt: HAIRLINE_PT }, h: .Fill, style: v.style(ui.Style { bg: .Some(look.veil.with_alpha(0.14)) }) })
+        v.decorative()
+    }
+}

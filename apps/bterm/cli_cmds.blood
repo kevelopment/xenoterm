@@ -226,6 +226,8 @@ priv fn bt_action_name(action: BtAction) -> Option<str> {
         .ResizeDown => BtAction.ResizeDown,
         .NewWindow => BtAction.NewWindow,
         .ToggleQuickTerminal => BtAction.ToggleQuickTerminal,
+        .ToggleSidebar => BtAction.ToggleSidebar,
+        .SearchConversations => BtAction.SearchConversations,
         .OpenSettings => BtAction.OpenSettings,
         .OpenPalette => BtAction.OpenPalette,
         .OpenFind => BtAction.OpenFind,

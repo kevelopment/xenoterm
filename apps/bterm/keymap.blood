@@ -31,6 +31,8 @@ priv enum BtAction {
     ResizeDown,
     NewWindow,
     ToggleQuickTerminal,
+    ToggleSidebar,
+    SearchConversations,
     OpenSettings,
     OpenPalette,
     OpenFind,
@@ -108,7 +110,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 46] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 48] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -142,6 +144,8 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 46] = [
     (BtAction.ResizeDown, "resize_split:down"),
     (BtAction.NewWindow, "new_window"),
     (BtAction.ToggleQuickTerminal, "toggle_quick_terminal"),
+    (BtAction.ToggleSidebar, "toggle_sidebar"),
+    (BtAction.SearchConversations, "search_conversations"),
     (BtAction.OpenSettings, "open_config"),
     (BtAction.OpenPalette, "toggle_command_palette"),
     (BtAction.OpenFind, "start_search"),
@@ -422,6 +426,8 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Cmd+,", platform, .OpenSettings)
             km_set_default(mut bindings, "Cmd+Shift+P", platform, .OpenPalette)
             km_set_default(mut bindings, "Cmd+F", platform, .OpenFind)
+            km_set_default(mut bindings, "Cmd+Shift+F", platform, .SearchConversations)
+            km_set_default(mut bindings, "Cmd+B", platform, .ToggleSidebar)
             km_set_default(mut bindings, "Cmd+C", platform, .Copy)
             km_set_default(mut bindings, "Cmd+V", platform, .Paste)
             km_set_default(mut bindings, "Cmd+=", platform, .FontIncrease)
@@ -608,6 +614,8 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .ToggleZoom
         | .NewWindow
         | .ToggleQuickTerminal
+        | .ToggleSidebar
+        | .SearchConversations
         | .OpenSettings
         | .OpenPalette
         | .OpenFind
@@ -946,6 +954,8 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "New Window", "Window", .NewWindow)
     km_push_palette_cmd(mut out, bindings, platform, "Close Window", "Window", .CloseWindow)
     km_push_palette_cmd(mut out, bindings, platform, "Toggle Quick Terminal", "Window", .ToggleQuickTerminal)
+    km_push_palette_cmd(mut out, bindings, platform, "Toggle Sidebar", "Window", .ToggleSidebar)
+    km_push_palette_cmd(mut out, bindings, platform, "Search Conversations", "Window", .SearchConversations)
     km_push_palette_cmd(mut out, bindings, platform, "Quit bterm", "Window", .QuitApp)
 
     km_push_palette_cmd(mut out, bindings, platform, "Copy", "Edit", .Copy)

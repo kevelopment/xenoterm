@@ -66,6 +66,8 @@ blood build --dev bterm.main -o /tmp/bterm
 | `chrome.blood` | `bt_` / `ch_` | Pure declarative window chrome, tab bar, split view, command palette, settings modal, toasts, and confirm dialog |
 | `inspector.blood` | `bt_insp_` | Pure Terminal Inspector snapshot model and overlay drawer (pending wiring into `main.blood`) |
 | `worker.blood` | `dm_` / `bt_` | Single-pane threaded PTY worker (`dm_local_worker`) and multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
+| `sidebar.blood` | `sb_` | Vertical tab list, conversation search, and notification badges |
+| `sessions.blood` | `ss_` | Conversation index for Claude Code, omp, and pi |
 | `main.blood` | `dm_` / `bt_` | `bterm.main` entry point, multi-window/tab/split app host (`bt_run_app`), and single-pane host (`dm_run_single`) |
 
 ## Notes & limitations
@@ -80,6 +82,15 @@ blood build --dev bterm.main -o /tmp/bterm
   (non-demo `--screenshot`) runs use the dedicated single-pane runner (`dm_run_single`), which
   reads only `clipboard_write` from `--config` (or the default config path) and ignores other
   config settings.
+- **Sidebar & conversations:** tabs are listed in a sidebar (`vertical_tabs = true`,
+  `sidebar_width = 240`, drag its edge to resize); `Cmd+B` switches back to the top tab bar.
+  Settings > Appearance > Tab bar picks the top bar, a solid sidebar, or a glass one
+  (`sidebar_glass = true`, macOS).
+  Badges count notifications (bell, OSC 9/777/99, or an agent going from working to idle) in tabs
+  you are not looking at, and the Dock icon shows the total. `Cmd+Shift+F` searches open tabs and
+  saved Claude Code, omp and pi conversations by title, folder and the start of each typed prompt;
+  Enter reopens one in a new tab. `bterm --index-sessions` refreshes the index in
+  `~/Library/Caches/bterm/sessions.tsv` (`~/.cache/bterm` elsewhere) and never changes transcripts.
 - **Configuration & hot-reload:** by default `bterm` loads and saves its TOML config at
   `$XDG_CONFIG_HOME/bterm/config.toml` or `~/.config/bterm/config.toml` (`%APPDATA%\bterm\config.toml`
   on Windows), or the path passed to `--config`. Interactive edits in Settings persist via

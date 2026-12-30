@@ -48,6 +48,10 @@ priv struct BtConfig {
     priv bell_haptic: bool = true,
     priv cursor_blink: bool = true,
     priv quick_terminal_hotkey: str = "",
+    priv vertical_tabs: bool = true,
+    /// Lets the desktop show through the sidebar as native glass (macOS). The terminal stays opaque.
+    priv sidebar_glass: bool = true,
+    priv sidebar_width: f32 = 240.0,
     priv keys: Vec<BtKeybind> = [],
 }
 
@@ -264,6 +268,15 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "cursor_blink" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.cursor_blink = v
+        },
+        "sidebar_glass" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.sidebar_glass = v
+        },
+        "vertical_tabs" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.vertical_tabs = v
+        },
+        "sidebar_width" => if cfg_parse_toml_f32(val, key, 160.0, 480.0, mut warnings) is .Some(v) {
+            cfg.sidebar_width = v
         },
         "quick_terminal_hotkey" => match val {
             .Str(v) => cfg.quick_terminal_hotkey = v.clone(),
@@ -870,6 +883,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         bell_haptic,
         cursor_blink,
         quick_terminal_hotkey,
+        vertical_tabs,
+        sidebar_glass,
+        sidebar_width,
         keys,
     } = cfg
     let BtConfig {
@@ -894,6 +910,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         bell_haptic: d_bell_haptic,
         cursor_blink: d_cursor_blink,
         quick_terminal_hotkey: d_quick_terminal_hotkey,
+        vertical_tabs: d_vertical_tabs,
+        sidebar_glass: d_sidebar_glass,
+        sidebar_width: d_sidebar_width,
         keys: d_keys,
     } = defaults
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if include_defaults { 512u64 } else { 128u64 })
@@ -964,6 +983,15 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || quick_terminal_hotkey != d_quick_terminal_hotkey {
         cfg_push_kv_str(mut out, "quick_terminal_hotkey", quick_terminal_hotkey)
+    }
+    if include_defaults || sidebar_glass != d_sidebar_glass {
+        cfg_push_kv_bool(mut out, "sidebar_glass", sidebar_glass)
+    }
+    if include_defaults || vertical_tabs != d_vertical_tabs {
+        cfg_push_kv_bool(mut out, "vertical_tabs", vertical_tabs)
+    }
+    if include_defaults || !cfg_f32_eq(sidebar_width, d_sidebar_width) {
+        cfg_push_kv_f32(mut out, "sidebar_width", sidebar_width)
     }
     if include_defaults {
         if keys.len() > 0u64 {

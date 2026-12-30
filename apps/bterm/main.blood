@@ -1968,6 +1968,7 @@ priv const bt_BELL_FLASH_NS: u64 = 140_000_000u64
 priv const bt_TOAST_NS: u64 = 2_800_000_000u64
 priv const bt_FACE_REG_CUSTOM: u8 = ui.FACE_USER + 3u8
 priv const bt_RESIZE_FLUSH_NS: u64 = 100_000_000u64
+priv const bt_INDEX_TIMEOUT_NS: u64 = 120000000000
 priv const bt_IDLE_POLL_MS: u64 = 250u64
 priv const bt_PALETTE_MAX_QUERY_BYTES: u64 = 128u64
 
@@ -2029,6 +2030,9 @@ priv struct BtWin {
     drag_dir: SplitDir = SplitDir.Horizontal,
     drag_container_start: f32 = 0.0,
     drag_container_span: f32 = 0.0,
+    priv sidebar_drag: bool = false,
+    priv sidebar_wheel: f32 = 0.0,
+    priv index_started_ns: u64 = 0,
     bar_press_active: bool = false,
     priv chrome_buttons_down: u8 = 0u8,
     pane_buttons_down: u8 = 0u8,
@@ -2080,6 +2084,7 @@ priv struct BtApp {
     last_quit_token: i32 = 0i32,
     quit_prompted_this_tick: bool = false,
     quitting: bool = false,
+    priv dock_badge: u64 = 0,
     inline_locals: Vec<BtInlineLocal>,
     ev_buf: buf<ui.engine.HostEvent>,
     rx_buf: std.bytes.Bytes,
@@ -2767,6 +2772,7 @@ priv fn bt_clear_pending_clipboard_if_overlay(mut app: BtApp, wi: u64) {
 
 priv fn bt_reset_win_capture(mut win: BtWin) needs { ui.WindowHost } {
     win.dragging = false
+    win.sidebar_drag = false
     win.drag_split = .None
     win.bar_press_active = false
     win.chrome_buttons_down = 0u8
@@ -2905,16 +2911,17 @@ priv fn bt_sync_config_meta(mut app: BtApp) {
 }
 
 priv fn bt_apply_glass(mut win: BtWin, cfg: BtConfig, is_dark: bool, theme: ui.terminal.Theme) needs { ui.WindowHost } {
-    if win.glass_synced && win.last_glass == cfg.glass && win.last_light_chrome == !is_dark {
+    let glass = cfg.glass || !win.model.is_quick && sb_is_glass(cfg, win.model.platform)
+    if win.glass_synced && win.last_glass == glass && win.last_light_chrome == !is_dark {
         return
     }
     win.glass_synced = true
-    win.last_glass = cfg.glass
+    win.last_glass = glass
     win.last_light_chrome = !is_dark
     if !win.sh.has_cap(ui.CAP_GLASS) {
         return
     }
-    if cfg.glass {
+    if glass {
         let appearance: ui.GlassAppearance = if is_dark {
             ui.GlassAppearance.Dark
         } else {
@@ -2923,8 +2930,10 @@ priv fn bt_apply_glass(mut win: BtWin, cfg: BtConfig, is_dark: bool, theme: ui.t
         let radius: f32 = if win.model.is_quick { 14.0 } else { 0.0 }
         let tint_rgb: u32 = (theme.bg.r.to_u32() << 16) | (theme.bg.g.to_u32() << 8) | theme.bg.b.to_u32()
         let knobs: ui.GlassKnobs = ui.GlassKnobs {
-            glass_opacity: 1.0,
-            frost_opacity: 0.0,
+            // `NSGlassEffectView` cannot see past an opaque window, and only the quick panel is not
+            // one. Frost blurs the desktop behind either.
+            glass_opacity: if win.model.is_quick { 1.0 } else { 0.0 },
+            frost_opacity: if win.model.is_quick { 0.0 } else { 1.0 },
             tint_alpha: 0.0,
             corner_radius: radius,
             tint_rgb,
@@ -2986,6 +2995,7 @@ priv fn bt_apply_config_to_win(
         bt_measure_metrics(win.sh, cfg, win.reg_face, is_headless)
     }
     win.model.cfg = cfg_clone(cfg)
+    win.model.sidebar_w = bt_requested_sidebar_w(cfg, win.model.is_quick)
     win.model.theme = bt_clone_theme(theme)
     if win.model.is_dark != is_dark {
         if win.model.overlay is .Settings { tab, .. } {
@@ -3050,11 +3060,16 @@ priv fn bt_apply_config_all(
     }
 }
 
+priv fn bt_requested_sidebar_w(cfg: BtConfig, is_quick: bool) -> f32 {
+    if cfg.vertical_tabs && !is_quick { cfg.sidebar_width } else { 0.0 }
+}
+
 priv fn bt_ws_bounds(m: BtWinModel) -> ui.Rect {
     let bar_h: f32 = bt_chrome_bar_height(m)
     let w: f32 = std.f32.max(1.0, if std.f32.is_finite(m.win_w) { m.win_w } else { 1.0 })
     let h: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_h) { m.win_h } else { 1.0 }) - bar_h)
-    ui.Rect { x: 0.0, y: bar_h, w, h }
+    let side_w: f32 = bt_sidebar_w(m)
+    ui.Rect { x: side_w, y: bar_h, w: std.f32.max(1.0, w - side_w), h }
 }
 
 priv fn bt_sync_native_title(mut win: BtWin) needs { ui.WindowHost } {
@@ -3173,6 +3188,22 @@ priv fn apply_workspace_osc_ext(
     }
 }
 
+/// Counts a notification on the pane's tab unless the user is looking at it.
+priv fn bt_alert_pane(mut m: BtWinModel, pane_id: PaneId, now_ns: u64) {
+    if m.is_focused && bt_pane_in_active_tab(m.ws, pane_id) { return }
+    if ly_alert(mut m.ws, pane_id, now_ns) { m.dirty = true }
+}
+
+/// Shows the unseen notifications of all windows on the Dock icon.
+priv fn bt_sync_dock_badge(mut app: BtApp) needs { ui.desktop.Host } {
+    let total: u64 = 0
+    for i in 0..app.wins.len() { total += sb_alert_total(app.wins[i].model) }
+    if total == app.dock_badge { return }
+    app.dock_badge = total
+    let label: Option<str> = if total > 0 { .Some(sb_badge_text(total)) } else { .None }
+    let _ = try { ui.desktop.set_dock_badge(label)?; true } catch { _ => false }
+}
+
 priv fn bt_dispatch_pane_actions(
     mut app: BtApp,
     win_id: u64,
@@ -3234,6 +3265,7 @@ priv fn bt_dispatch_pane_actions(
                 }
             }
             .Bell => {
+                bt_alert_pane(mut app.wins[wi].model, pane_id, now_ns)
                 if app.cfg.bell_visual {
                     app.wins[wi].model.bell_flash = true
                     app.wins[wi].bell_until_ns = now_ns.saturating_add(bt_BELL_FLASH_NS)
@@ -3248,12 +3280,23 @@ priv fn bt_dispatch_pane_actions(
             }
             .OscExt(ext) => {
                 if !apply_workspace_osc_ext(mut app.wins[wi].model, pane_id, pi, ext, mut sync_cursor) {
+                    let posts: bool = match ext {
+                        .Notification { .. } => true,
+                        .KittyNotification { notification, .. } => notification.payload_type != "close",
+                        _ => false,
+                    }
+                    if posts { bt_alert_pane(mut app.wins[wi].model, pane_id, now_ns) }
                     dm_handle_osc_ext(ext, mut app.wins[wi].model.panes[pi].notif_buf)
                 }
             }
             .TitleChanged(raw_title) => {
                 let next_title: str = dm_sanitize_title(raw_title)
                 if next_title != app.wins[wi].model.panes[pi].title {
+                    // An agent that stops working has finished or needs an answer.
+                    let was_working: bool = sb_title_state(app.wins[wi].model.panes[pi].title).0 == .Working
+                    if was_working && sb_title_state(next_title).0 == .Idle {
+                        bt_alert_pane(mut app.wins[wi].model, pane_id, now_ns)
+                    }
                     app.wins[wi].model.panes[pi].title = move next_title
                     app.wins[wi].model.dirty = true
                     bt_sync_native_title(mut app.wins[wi])
@@ -3456,7 +3499,8 @@ priv fn bt_open_window_result(
         0.0
     }
     let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
-    let win_w: f32 = cols.to_f32() * defaults.cell_w + (defaults.pad_x + app.cfg.padding_x) * 2.0
+    let side_w: f32 = bt_requested_sidebar_w(app.cfg, is_quick)
+    let win_w: f32 = cols.to_f32() * defaults.cell_w + (defaults.pad_x + app.cfg.padding_x) * 2.0 + side_w
     let win_h: f32 = rows.to_f32() * defaults.cell_h + (defaults.pad_y + app.cfg.padding_y) * 2.0 + init_bar_h
     let surface_mode: ui.SurfaceMode = bt_window_surface_mode(app.is_headless, is_quick, std.os.target() is .Windows, init_bar_h)
     let sh: ui.Window = ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, bt_ui_theme_for(is_dark), surface_mode)
@@ -3498,6 +3542,7 @@ priv fn bt_open_window_result(
         dirty: true,
         pending_msgs: Vec.new<BtMsg>(),
         caption_right_inset,
+        sidebar_w: side_w,
     }
     let win: BtWin = BtWin {
         sh: move sh,
@@ -3518,7 +3563,7 @@ priv fn bt_open_window_result(
     let _ = bt_bind_window_fonts(mut win, app.cfg, now_ns)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(win.sh, app.cfg, win.reg_face, app.is_headless)
     if !app.is_headless && !is_quick {
-        let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + metrics.pad_x * 2.0)
+        let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + metrics.pad_x * 2.0 + side_w)
         let want_h_u32: u32 = dm_ceil_u32(rows.to_f32() * metrics.cell_h + metrics.pad_y * 2.0 + init_bar_h)
         win.sh.set_logical_size(want_w_u32, want_h_u32)
         win.model.win_w = want_w_u32.to_f32()
@@ -3532,7 +3577,7 @@ priv fn bt_open_window_result(
     }
     bt_apply_glass(mut win, app.cfg, is_dark, theme)
     let pane_h: f32 = std.f32.max(1.0, win.model.win_h - bt_chrome_bar_height(win.model))
-    let initial_size: vt.GridSize = metrics.grid_for(win.model.win_w, pane_h)
+    let initial_size: vt.GridSize = metrics.grid_for(bt_ws_bounds(win.model).w, pane_h)
     app.wins.push(move win)
     if bt_spawn_pane(mut app, win_id, first_pane_id, initial_size, cwd, cmd, allow_cwd_fallback, mux, now_ns) is .Err(msg) {
         let prev_sync: bool = app.hotkey_needs_sync
@@ -4470,9 +4515,226 @@ priv fn bt_palette_append(mut win: BtWin, extra: str) {
             win.model.overlay = BtOverlay.Palette { query: move next_q, selected: 0u64 }
             win.model.dirty = true
         }
+        .Search { query, .. } => {
+            let rem: u64 = if query.len() < bt_PALETTE_MAX_QUERY_BYTES { bt_PALETTE_MAX_QUERY_BYTES - query.len() } else { 0 }
+            bt_set_search(mut win, std.text.concat(query, bt_sanitize_single_line(extra, rem)))
+        }
         other => {
             win.model.overlay = move other
         }
+    }
+}
+
+priv fn bt_set_search(mut win: BtWin, move query: str) {
+    sb_refresh_hits(mut win.model, query)
+    win.model.overlay = BtOverlay.Search { query: move query, selected: 0 }
+    win.model.dirty = true
+}
+
+/// Refreshes the conversation index in a separate low-priority process. The shell exits at once and
+/// leaves the indexer to the system, so nothing waits for it here.
+priv fn bt_start_index() -> bool needs { std.os.Libc, std.sys.Process } {
+    try {
+        let exe = std.os.self_path()?
+        let cmd = std.sys.Command {
+            args: ["-c", "nice -n 10 \"$0\" --index-sessions </dev/null >/dev/null 2>&1 &", move exe],
+            ..std.sys.command("/bin/sh")
+        }
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn bt_toggle_search(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.wins[wi].model.is_quick { return }
+    if app.wins[wi].model.overlay is BtOverlay.Search { .. } {
+        app.wins[wi].model.overlay = BtOverlay.None
+        app.wins[wi].model.dirty = true
+        return
+    }
+    if !app.cfg.vertical_tabs { bt_toggle_sidebar(mut app, win_id, mux, now_ns) }
+    if bt_sidebar_w(app.wins[wi].model) <= 0.0 {
+        bt_set_toast(mut app, win_id, "Make the window wider to search", now_ns)
+        return
+    }
+    bt_clear_pending_clipboard_if_overlay(mut app, wi)
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    app.wins[wi].model.sb_now_s = bt_wall_s()
+    if ss_index_path() is .Some(path) {
+        app.wins[wi].model.sb_stamp = ss_index_stamp(path)
+        app.wins[wi].model.convs = ss_load_index(path)
+    }
+    app.wins[wi].model.sb_indexing = bt_start_index()
+    app.wins[wi].index_started_ns = now_ns
+    bt_set_search(mut app.wins[wi], "")
+}
+
+priv fn bt_wall_s() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { (ns / 1000000000).to_u64() } else { 0 }
+}
+
+/// Picks up a finished index while the search is open and frees the conversations once it is closed.
+priv fn bt_sync_search(mut app: BtApp, now_ns: u64) needs { std.sys.Env, std.sys.Fs } {
+    for i in 0..app.wins.len() {
+        let open: Option<(str, u64)> = match app.wins[i].model.overlay {
+            .Search { query, selected } => .Some((query.clone(), selected)),
+            _ => .None,
+        }
+        if open is .Some((query, selected)) {
+            if !app.wins[i].model.sb_indexing { continue }
+            let .Some(path) = ss_index_path() else { continue }
+            let stamp = ss_index_stamp(path)
+            if stamp != app.wins[i].model.sb_stamp {
+                app.wins[i].model.sb_stamp = stamp
+                app.wins[i].model.convs = ss_load_index(path)
+                app.wins[i].model.sb_indexing = false
+                sb_refresh_hits(mut app.wins[i].model, query)
+                let n = app.wins[i].model.sb_hits.len()
+                app.wins[i].model.overlay = BtOverlay.Search { query, selected: if selected < n { selected } else { 0 } }
+                app.wins[i].model.dirty = true
+            } else if now_ns.saturating_sub(app.wins[i].index_started_ns) > bt_INDEX_TIMEOUT_NS {
+                app.wins[i].model.sb_indexing = false
+                app.wins[i].model.dirty = true
+            }
+        } else if app.wins[i].model.convs.len() > 0 || app.wins[i].model.sb_hits.len() > 0 {
+            app.wins[i].model.convs = Vec.new<SsConv>()
+            app.wins[i].model.sb_hits = Vec.new<SbHit>()
+            app.wins[i].model.sb_indexing = false
+        }
+    }
+}
+
+priv fn bt_toggle_sidebar(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.Log } {
+    app.cfg.vertical_tabs = !app.cfg.vertical_tabs
+    bt_persist_field(mut app, win_id, "vertical_tabs", if app.cfg.vertical_tabs { "true" } else { "false" }, false, now_ns)
+    bt_apply_config_all(mut app, mux, now_ns, false)
+}
+
+/// Shows the tab a conversation was opened in, in any window. Returns whether there is one.
+priv fn bt_show_open_conv(mut app: BtApp, id: str, mux: view BtMux, now_ns: u64) -> bool needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    for wi in 0..app.wins.len() {
+        for pi in 0..app.wins[wi].model.panes.len() {
+            if app.wins[wi].model.panes[pi].conv_id != id { continue }
+            let pid = app.wins[wi].model.panes[pi].id
+            let win_id = app.wins[wi].model.win_id
+            if ly_focus_pane(mut app.wins[wi].model.ws, pid) {
+                app.wins[wi].sh.set_visible(true)
+                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Reopens a saved conversation in a new tab: a login shell in its folder with the resume command
+/// typed in, so shell aliases apply and the tab stays usable after the agent exits.
+priv fn bt_open_conv(mut app: BtApp, win_id: u64, agent: SsAgent, id: str, cwd: str, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(command) = ss_resume_command(agent, id) else { return }
+    if bt_show_open_conv(mut app, id, mux, now_ns) { return }
+    if agent is .Claude {
+        // Two processes on one transcript would overwrite each other's turns.
+        if ss_claude_pid(app.home, id) is .Some(pid) {
+            let alive = try {
+                let _ = std.sys.Process.run(std.sys.Command { args: ["-0", "${pid}"], ..std.sys.command("/bin/kill") })?
+                true
+            } catch { _ => false }
+            if alive {
+                bt_set_toast(mut app, win_id, "Already running in another terminal (pid ${pid})", now_ns)
+                return
+            }
+        }
+    }
+    let there = try { std.sys.Fs.exists(cwd)? } catch { _ => false }
+    if cwd.is_empty() || !there {
+        bt_set_toast(mut app, win_id, "Its folder no longer exists: ${cwd}", now_ns)
+        return
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let before = app.wins[wi].model.panes.len()
+    bt_exec_new_tab_in(mut app, win_id, cwd, mux, now_ns)
+    let .Some(wi2) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.wins[wi2].model.panes.len() != before + 1 { return }
+    app.wins[wi2].model.panes[before].conv_id = id.clone()
+    let mux_id = app.wins[wi2].model.panes[before].mux_id
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(command)
+    bytes.push_byte(13)
+    bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
+}
+
+priv fn bt_pick_hit(mut app: BtApp, win_id: u64, row: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if row >= app.wins[wi].model.sb_hits.len() { return }
+    let hit = app.wins[wi].model.sb_hits[row]
+    app.wins[wi].model.overlay = BtOverlay.None
+    app.wins[wi].model.dirty = true
+    match hit {
+        .Tab(raw) => {
+            if bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) is .Some(ti) {
+                bt_exec_action(mut app, win_id, BtAction.SelectTab(ti), mux, now_ns)
+            }
+        }
+        .Conv(ci) => {
+            if ci < app.wins[wi].model.convs.len() {
+                let agent = app.wins[wi].model.convs[ci].agent
+                let id = app.wins[wi].model.convs[ci].id.clone()
+                let cwd = app.wins[wi].model.convs[ci].cwd.clone()
+                bt_open_conv(mut app, win_id, agent, id, cwd, mux, now_ns)
+            }
+        }
+    }
+}
+
+/// Keys for the search field. Text arrives as `EV_TEXT` and takes the palette's path.
+priv fn bt_search_key(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mods: vt.KeyMods, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Search { query, selected } = app.wins[wi].model.overlay else { return }
+    let n = app.wins[wi].model.sb_hits.len()
+    let typed = query.clone()
+    let at = selected
+    if ev.a == ui.engine.HOST_KEY_ESCAPE {
+        app.wins[wi].model.overlay = BtOverlay.None
+        app.wins[wi].model.dirty = true
+    } else if ev.a == ui.engine.HOST_KEY_ENTER {
+        if (ev.mods & ui.engine.MOD_REPEAT) == 0u32 { bt_pick_hit(mut app, win_id, at, mux, now_ns) }
+    } else if ev.a == ui.engine.HOST_KEY_BACKSPACE {
+        // Cmd+Backspace clears the field, as it does in every macOS text field.
+        bt_set_search(mut app.wins[wi], if mods.super_key { "" } else { bt_pop_utf8_scalar(typed) })
+    } else if ev.a == ui.engine.HOST_KEY_UP && n > 0 {
+        app.wins[wi].model.overlay = BtOverlay.Search { query: typed, selected: if at == 0 { n - 1 } else { at - 1 } }
+        app.wins[wi].model.dirty = true
+    } else if ev.a == ui.engine.HOST_KEY_DOWN && n > 0 {
+        app.wins[wi].model.overlay = BtOverlay.Search { query: typed, selected: if at + 1 >= n { 0 } else { at + 1 } }
+        app.wins[wi].model.dirty = true
+    } else if ev.a == ui.engine.HOST_KEY_SPACE && !mods.ctrl && !mods.alt && !mods.super_key {
+        bt_palette_append(mut app.wins[wi], " ")
+    }
+}
+
+/// Turns wheel motion over the sidebar into whole rows.
+priv fn bt_sidebar_wheel(mut win: BtWin, ev: ui.engine.HostEvent) {
+    win.sidebar_wheel -= ev.b.to_f32() / 16.0
+    let step = SB_ROW_PT * 0.5
+    let rows: i64 = (win.sidebar_wheel / step).to_i64()
+    if rows == 0 { return }
+    win.sidebar_wheel -= rows.to_f32() * step
+    win.model.dirty = true
+    let moved: Option<(str, u64)> = match win.model.overlay {
+        .Search { query, selected } => {
+            let n = win.model.sb_hits.len().to_i64()
+            let next = selected.to_i64() + rows
+            .Some((query.clone(), if n == 0 || next < 0 { 0 } else if next >= n { (n - 1).to_u64() } else { next.to_u64() }))
+        }
+        _ => .None,
+    }
+    match moved {
+        .Some((query, selected)) => win.model.overlay = BtOverlay.Search { query, selected },
+        .None => sb_scroll(mut win.model, rows),
     }
 }
 
@@ -4482,8 +4744,17 @@ priv fn bt_exec_new_tab(
     mux: view BtMux,
     now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    bt_exec_new_tab_in(mut app, win_id, bt_focused_cwd(app, win_id), mux, now_ns)
+}
+
+priv fn bt_exec_new_tab_in(
+    mut app: BtApp,
+    win_id: u64,
+    cwd: str,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let cwd: str = bt_focused_cwd(app, win_id)
     let .Some(new_pane) = ly_new_tab(mut app.wins[wi].model.ws) else { return }
     let bounds: ui.Rect = bt_ws_bounds(app.wins[wi].model)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
@@ -4700,6 +4971,8 @@ priv fn bt_exec_action(
             }
         }
         .ToggleQuickTerminal => bt_toggle_quick_terminal(mut app, mux, now_ns),
+        .ToggleSidebar => bt_toggle_sidebar(mut app, win_id, mux, now_ns),
+        .SearchConversations => bt_toggle_search(mut app, win_id, mux, now_ns),
         .OpenSettings => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
@@ -4725,7 +4998,7 @@ priv fn bt_exec_action(
         .Paste => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if app.wins[wi].sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
-                    if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+                    if app.wins[wi].model.overlay is BtOverlay.Palette { .. } | BtOverlay.Search { .. } {
                         bt_palette_append(mut app.wins[wi], clip)
                     } else if app.wins[wi].model.overlay is BtOverlay.None {
                         bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Paste(clip), mux, now_ns)
@@ -4779,6 +5052,25 @@ priv fn bt_handle_msg(
         .NewTab => bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns),
         .OpenSettings => bt_exec_action(mut app, win_id, BtAction.OpenSettings, mux, now_ns),
         .OpenPalette => bt_exec_action(mut app, win_id, BtAction.OpenPalette, mux, now_ns),
+        .OpenSearch => {
+            // A click on the open field keeps it open.
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if !(app.wins[wi].model.overlay is BtOverlay.Search { .. }) { bt_toggle_search(mut app, win_id, mux, now_ns) }
+            }
+        }
+        .SearchPick(row) => bt_pick_hit(mut app, win_id, row, mux, now_ns),
+        .SetTabStyle(style) => {
+            // The top bar keeps the last sidebar look for the next time the sidebar is shown.
+            if style != .Top && app.cfg.sidebar_glass != (style == .Glass) {
+                app.cfg.sidebar_glass = style == .Glass
+                bt_persist_field(mut app, win_id, "sidebar_glass", if app.cfg.sidebar_glass { "true" } else { "false" }, false, now_ns)
+            }
+            if app.cfg.vertical_tabs != (style != .Top) {
+                bt_toggle_sidebar(mut app, win_id, mux, now_ns)
+            } else {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            }
+        }
         .CloseOverlay => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
@@ -5303,12 +5595,23 @@ priv fn bt_handle_overlay_event(
         if (ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP) && !bt_is_left_button(ev.mods) {
             return
         }
+        if ev.kind == ui.engine.EV_DOWN && (app.wins[wi].model.overlay is BtOverlay.Search { .. })
+            && !bt_in_chrome(app.wins[wi].model, px, py)
+        {
+            app.wins[wi].model.overlay = BtOverlay.None
+            app.wins[wi].model.dirty = true
+            return
+        }
         let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
         app.wins[wi].model.dirty = true
         bt_drain_win_msgs(mut app, win_id, mux, now_ns)
         return
     }
     if ev.kind == ui.engine.EV_SCROLL {
+        if app.wins[wi].model.overlay is BtOverlay.Search { .. } {
+            bt_sidebar_wheel(mut app.wins[wi], ev)
+            return
+        }
         let px: f32 = app.wins[wi].pointer_x
         let py: f32 = app.wins[wi].pointer_y
         let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
@@ -5320,12 +5623,12 @@ priv fn bt_handle_overlay_event(
         match km_match_event_full(app.keymap, ev, app.platform) {
             .Matched(action) => {
                 match action {
-                    .OpenSettings | .OpenPalette | .QuitApp | .CloseWindow => {
+                    .OpenSettings | .OpenPalette | .SearchConversations | .QuitApp | .CloseWindow => {
                         bt_exec_action(mut app, win_id, action, mux, now_ns)
                         return
                     }
                     .Paste => {
-                        if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+                        if app.wins[wi].model.overlay is BtOverlay.Palette { .. } | BtOverlay.Search { .. } {
                             bt_exec_action(mut app, win_id, BtAction.Paste, mux, now_ns)
                             return
                         }
@@ -5345,6 +5648,10 @@ priv fn bt_handle_overlay_event(
     if ev.kind == ui.engine.EV_KEY {
         let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
         let no_chord: bool = !mods.ctrl && !mods.alt && !mods.super_key
+        if app.wins[wi].model.overlay is BtOverlay.Search { .. } {
+            bt_search_key(mut app, win_id, ev, mods, mux, now_ns)
+            return
+        }
         if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
             if ev.a == ui.engine.HOST_KEY_ESCAPE {
                 app.wins[wi].model.overlay = BtOverlay.None
@@ -5431,7 +5738,7 @@ priv fn bt_handle_overlay_event(
         }
         return
     }
-    if ev.kind == ui.engine.EV_TEXT && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) {
+    if ev.kind == ui.engine.EV_TEXT && (app.wins[wi].model.overlay is BtOverlay.Palette { .. } | BtOverlay.Search { .. }) {
         let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
         if !mods.ctrl && !mods.super_key
             && ev.b >= 32i32 && ev.b != 127i32
@@ -5443,7 +5750,7 @@ priv fn bt_handle_overlay_event(
         }
         return
     }
-    if ev.kind == ui.engine.EV_COMMIT && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) && ime_text.len() > 0u64 {
+    if ev.kind == ui.engine.EV_COMMIT && (app.wins[wi].model.overlay is BtOverlay.Palette { .. } | BtOverlay.Search { .. }) && ime_text.len() > 0u64 {
         bt_palette_append(mut app.wins[wi], ime_text)
     }
 }
@@ -5577,6 +5884,8 @@ priv fn bt_handle_host_event(
     }
     if ev.kind == ui.engine.EV_FOCUS {
         app.wins[wi].model.is_focused = true
+        let seen: u64 = app.wins[wi].model.ws.active
+        if seen < app.wins[wi].model.ws.tabs.len() { app.wins[wi].model.ws.tabs[seen].alerts = 0 }
         app.wins[wi].ime_has_state = false
         app.focused_win_id = win_id
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
@@ -5604,6 +5913,13 @@ priv fn bt_handle_host_event(
             app.wins[wi].has_ptr = true
             app.wins[wi].pointer_x = px
             app.wins[wi].pointer_y = py
+            if app.wins[wi].sidebar_drag {
+                app.wins[wi].model.sidebar_w = ch_clamp_f32(px, SB_MIN_W_PT, std.f32.min(SB_MAX_W_PT,
+                    std.f32.max(SB_MIN_W_PT, app.wins[wi].model.win_w - SB_MIN_TERMINAL_PT)))
+                app.wins[wi].model.dirty = true
+                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                return true
+            }
             let span: f32 = app.wins[wi].drag_container_span
             if span > 1.0 {
                 if app.wins[wi].drag_split is .Some(sid) {
@@ -5623,6 +5939,16 @@ priv fn bt_handle_host_event(
             if bt_is_left_button(ev.mods) {
                 app.wins[wi].dragging = false
                 app.wins[wi].drag_split = .None
+                if app.wins[wi].sidebar_drag {
+                    app.wins[wi].sidebar_drag = false
+                    let width: f32 = std.f32.floor(app.wins[wi].model.sidebar_w)
+                    if width != app.cfg.sidebar_width {
+                        app.cfg.sidebar_width = width
+                        bt_persist_field(mut app, win_id, "sidebar_width", bt_fmt_f32_toml(width), false, now_ns)
+                        bt_apply_config_all(mut app, mux, now_ns, false)
+                    }
+                    return true
+                }
                 app.wins[wi].model.dirty = true
                 return true
             }
@@ -5697,7 +6023,13 @@ priv fn bt_handle_host_event(
             }
             return true
         }
-        if bar_h > 0.0 && py < bar_h {
+        if is_left && sb_on_grip(app.wins[wi].model, px, py) {
+            app.wins[wi].dragging = true
+            app.wins[wi].sidebar_drag = true
+            app.wins[wi].drag_dir = SplitDir.Horizontal
+            return true
+        }
+        if bt_in_chrome(app.wins[wi].model, px, py) {
             if (app.wins[wi].pane_buttons_down & btn_bit) != 0u8 {
                 bt_clear_win_pointer_state(mut app.wins[wi])
             }
@@ -5785,7 +6117,7 @@ priv fn bt_handle_host_event(
                 return true
             }
         }
-        let in_bar: bool = bar_h > 0.0 && py < bar_h
+        let in_bar: bool = bt_in_chrome(app.wins[wi].model, px, py)
         let bar_pressed: bool = app.wins[wi].bar_press_active
         if in_bar || bar_pressed || app.wins[wi].last_ptr_in_bar {
             app.wins[wi].last_ptr_in_bar = in_bar
@@ -5869,6 +6201,10 @@ priv fn bt_handle_host_event(
     if ev.kind == ui.engine.EV_SCROLL {
         let px: f32 = app.wins[wi].pointer_x
         let py: f32 = app.wins[wi].pointer_y
+        if app.wins[wi].has_ptr && py >= bar_h && bt_in_chrome(app.wins[wi].model, px, py) {
+            bt_sidebar_wheel(mut app.wins[wi], ev)
+            return true
+        }
         if !app.wins[wi].has_ptr || py >= bar_h {
             let bounds: ui.Rect = bt_ws_bounds(app.wins[wi].model)
             let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, BT_DIVIDER_PT)
@@ -5901,8 +6237,9 @@ priv fn bt_desired_cursor(win: BtWin) -> ui.PointerCursor {
     if win.dragging {
         want_cursor = if win.drag_dir == .Horizontal { .ResizeEW } else { .ResizeNS }
     } else if win.model.overlay is BtOverlay.None {
-        let bar_h: f32 = bt_chrome_bar_height(win.model)
-        if !(win.pane_buttons_down == 0u8 && win.has_ptr && bar_h > 0.0 && win.pointer_y < bar_h) {
+        if win.pane_buttons_down == 0u8 && win.has_ptr && sb_on_grip(win.model, win.pointer_x, win.pointer_y) {
+            want_cursor = .ResizeEW
+        } else if !(win.pane_buttons_down == 0u8 && win.has_ptr && bt_in_chrome(win.model, win.pointer_x, win.pointer_y)) {
             let bounds: ui.Rect = bt_ws_bounds(win.model)
             let res: LyLayoutResult = ly_compute_rects(win.model.ws, bounds, BT_DIVIDER_PT)
             let hit_div: Option<LyDivider> = if win.pane_buttons_down == 0u8 && win.has_ptr {
@@ -6300,9 +6637,11 @@ priv fn bt_tick_windows(
     mux: view BtMux,
     now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    bt_sync_dock_badge(mut app)
     let wi: u64 = 0u64
     while wi < app.wins.len() {
         let win_id: u64 = app.wins[wi].model.win_id
+        sb_follow_active(mut app.wins[wi].model)
         if app.wins[wi].model.bell_flash && now_ns >= app.wins[wi].bell_until_ns {
             app.wins[wi].model.bell_flash = false
             app.wins[wi].model.dirty = true
@@ -6597,6 +6936,7 @@ priv fn bt_run_app_inner(
         bt_tick_windows(mut app, mux, post_ns)
         if !app.cfg_store.path.is_empty() && dm_elapsed_ns(app.last_cfg_poll_ns, post_ns) >= bt_CONFIG_POLL_NS {
             app.last_cfg_poll_ns = post_ns
+            bt_sync_search(mut app, post_ns)
             let target_id: u64 = if app.focused_win_id != 0u64 { app.focused_win_id } else { app.wins[0u64].model.win_id }
             bt_reload_config(mut app, target_id, mux, post_ns, false)
             if app.quitting || app.wins.len() == 0u64 {
@@ -6811,6 +7151,7 @@ pub fn main() -> u8 {
                 provide { log.Stderr(log.Stderr.Config { format: .Text, min_level: .Warn }) } {
                     std.sys.Process.ignore_sigpipe()
                     let words: Vec<str> = std.os.args()
+                    if words.len() == 1 && words[0] == "--index-sessions" { return ss_index_main() }
                     let parsed: DmArgs = dm_parse_args(words)
                     if (parsed.error is .None) && (parsed.show_help || parsed.show_version || (parsed.screenshot is .Some(_))) {
                         bt_win_attach_parent_console(.All)
