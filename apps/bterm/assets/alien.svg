@@ -1,37 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="skin" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#D8FF5A"/>
-      <stop offset="0.55" stop-color="#8CF02C"/>
-      <stop offset="1" stop-color="#3FBF1E"/>
-    </linearGradient>
+  <linearGradient id="hd" x1="0" y1="0" x2="0" y2="1">
+  <stop offset="0" stop-color="#E01B26"/>
+  <stop offset="1" stop-color="#B00C18"/>
+  </linearGradient>
   </defs>
-  <!-- Antennae -->
-  <g fill="none" stroke="#C6FA4E" stroke-width="40" stroke-linecap="round">
-    <path d="M372 262 C356 196 322 150 270 126"/>
-    <path d="M652 262 C668 196 702 150 754 126"/>
-  </g>
-  <circle cx="262" cy="122" r="46" fill="#D8FF5A"/>
-  <circle cx="762" cy="122" r="46" fill="#D8FF5A"/>
-  <!-- Head melting into drops of blood -->
-  <path fill="url(#skin)" d="M512 196
-    C748 196 904 304 904 470
-    C904 590 812 680 716 746
-    C700 758 694 772 694 792
-    L694 838 C694 862 676 880 653 880 C630 880 612 862 612 838
-    L612 832 C612 816 602 806 588 806 C574 806 566 818 562 834
-    C552 880 540 924 506 924 C472 924 456 880 446 834
-    C442 818 434 808 422 808 C408 808 398 818 398 832
-    C398 850 384 864 365 864 C346 864 332 850 332 830
-    L332 792 C332 772 324 758 308 746
-    C212 680 120 590 120 470
-    C120 304 276 196 512 196 Z"/>
-  <!-- Shine -->
-  <path fill="none" stroke="#FFFFFF" stroke-opacity="0.6" stroke-width="32" stroke-linecap="round" d="M196 414 C214 352 262 304 330 278"/>
-  <!-- The prompt is the face -->
-  <g fill="none" stroke="#0A1410" stroke-width="80" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M318 412 L450 512 L318 612"/>
-    <path d="M560 612 L716 612"/>
-  </g>
-</svg>
-
+  <path fill="url(#hd)" fill-rule="evenodd" d="M512 960C500 886 446 826 362 730C258 612 158 520 158 376C158 200 316 76 512 76C708 76 866 200 866 376C866 520 766 612 662 730C578 826 524 886 512 960Z M218 362C350 366 458 452 484 616C344 622 238 526 218 362Z M806 362C674 366 566 452 540 616C680 622 786 526 806 362Z"/>
+  </svg>
