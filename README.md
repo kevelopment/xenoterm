@@ -9,6 +9,15 @@ needs you, and let idle agents sleep until you return. The command is `xeno`.
 
 Xenoterm is a fork of bterm, the terminal in [Blood](https://github.com/anomalyco/blood). It is experimental.
 
+## Download
+
+[Xenoterm 0.1.0 for macOS](https://github.com/kevelopment/xenoterm/releases/download/v0.1.0/Xenoterm-0.1.0.dmg), an early
+version for Apple silicon and Intel, macOS 15 or later. Open the disk image and drag Xenoterm to Applications.
+
+It is not signed with an Apple developer certificate, so macOS blocks the first start. Try to open it once, then choose
+**Open Anyway** under System Settings > Privacy & Security. All versions are on the
+[releases page](https://github.com/kevelopment/xenoterm/releases).
+
 ## Demo
 
 ![Four scenes: an agent asks for an answer and its tab is opened, an idle agent goes to sleep and another resumes with its unsent text, the launcher starts Claude Code in a new worktree, and a search finds a closed session and reopens it.](docs/demo.webp)
@@ -38,7 +47,8 @@ desktop notifications. Xenoterm adds what you need to run several coding agents 
 
 - **Search past sessions:** `Cmd+Shift+F` finds closed Claude Code, omp and pi sessions from all your folders at once,
   by title, folder or the start of what you typed. Enter reopens one in a new tab, in its own folder.
-- **Sidebar:** each tab shows its agent, folder and branch. Rename tabs, or move them to a new window.
+- **Sidebar:** each tab shows its agent, folder and branch. Drag tabs to rearrange them,
+  rename them, or move them to a new window.
 - **Agent status:** working, idle, asleep or "Needs you". `Cmd+J` goes to the next agent that waits for an answer.
 - **Sleep:** stops idle agents and resumes them when you open their tab, with the text you had not sent yet.
 - **Launcher:** starts agents, also in a new worktree, and resumes past conversations.
