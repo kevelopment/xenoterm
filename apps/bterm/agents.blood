@@ -184,15 +184,15 @@ priv fn ag_proc(pid: u64, ppid: u64, pgid: u64, tpgid: u64, started_s: u64, titl
     AgProc { pid, ppid, pgid, tpgid, shell, agent: ss_parse_agent(ag_base(name)), started_s }
 }
 
-/// The job in the foreground of `shell_pid` and the children of that job, which is all that is asked
-/// about a pane. macOS answers directly, elsewhere `ps` lists every process.
-priv fn ag_processes(shell_pid: u64) -> Vec<AgProc> needs { pty.PtySys, std.sys.Process } {
+/// The job in the foreground of `shell_pid`, the children of that job and the agent known so far,
+/// which is all that is asked about a pane. macOS answers directly, elsewhere `ps` lists every process.
+priv fn ag_processes(shell_pid: u64, agent_pid: u64) -> Vec<AgProc> needs { pty.PtySys, std.sys.Process } {
     if !(std.os.target() is .MacOs) { return ag_ps() }
     let out: Vec<AgProc> = []
     let job = ag_job(shell_pid)
-    if job == 0 { return out }
-    let pids = pty.process_children(job)
-    pids.push(job)
+    let pids: Vec<u64> = if job == 0 { [] } else { pty.process_children(job) }
+    if job != 0 { pids.push(job) }
+    if agent_pid != 0 && !pids.contains(agent_pid) { pids.push(agent_pid) }
     for pid in pids.view_of() {
         if pty.process_info(pid) is .Some(p) {
             out.push(ag_proc(pid, p.parent, p.group, p.foreground, p.started_s, pty.process_name(pid)))
@@ -648,10 +648,12 @@ priv fn ag_note_title(mut p: BtPaneEntry, was: SbState, state: SbState, now_ns: 
 }
 
 priv fn ag_forget(mut p: BtPaneEntry) {
+    // The job that is there now has not been looked at for another agent.
+    if p.agent is .Some(_) { p.seen_job = 0 }
     p.agent = .None
     p.conv_id = ""
     p.agent_pid = 0
-    p.seen_job = 0
+    p.own_agent = false
     p.blocked = false
     p.kept_title = ""
     p.draft = ""
@@ -660,8 +662,22 @@ priv fn ag_forget(mut p: BtPaneEntry) {
 
 /// Plans a look at the foreground job of a pane without an agent when the job changes. One in which
 /// nothing was found is looked at again, less and less often, as it may still start or register one.
+/// The same goes for a pane whose agent left the foreground, unless the title still carries its mark.
 priv fn ag_watch(mut p: BtPaneEntry, job: u64, now_ns: u64) {
-    if !(p.agent is .None) || p.rest != .Awake { return }
+    if p.rest != .Awake { return }
+    if p.agent is .Some(_) {
+        if p.agent_pid == 0 || sb_title_state(p.title).0 != .None { return }
+        if job != p.seen_job {
+            p.seen_job = job
+            p.look_wait_ns = AG_ENDED_NS
+        } else if p.check_ns != 0 {
+            return
+        } else {
+            p.look_wait_ns = std.num.min(p.look_wait_ns * 2, AG_LOOK_MAX_NS)
+        }
+        if job != p.agent_pid { p.check_ns = now_ns.saturating_add(p.look_wait_ns) }
+        return
+    }
     if job != p.seen_job {
         p.seen_job = job
         p.look_wait_ns = AG_REGISTER_NS
@@ -679,12 +695,31 @@ priv fn ag_shown(p: BtPaneEntry) -> str {
     "${agent}\t${p.conv_id}\t${p.kept_title}\t${p.blocked}\t${sb_pane_state(p)}"
 }
 
+/// The agent that runs as `pid`, with the conversation it registered.
+priv fn ag_agent_of(home: str, procs: [AgProc], pid: u64) -> Option<(SsAgent, str)> needs { std.sys.Fs } {
+    for proc in procs {
+        if proc.pid != pid { continue }
+        if ag_claude_id(home, pid, proc.started_s) is .Some(id) { return .Some((SsAgent.Claude, id)) }
+        // omp and pi register no conversation, so one started by hand is known by name only.
+        if proc.agent is .Some(named) && named != .Claude { return .Some((named, "")) }
+    }
+    .None
+}
+
 /// Finds the agent running in `p` and its current conversation, which `/clear` can change. Forgets
-/// both when there is no agent. A pane whose title carries an agent's mark keeps what it knows.
+/// both when there is no agent. A pane whose title carries an agent's mark keeps what it knows, and so
+/// does one whose agent is suspended or lets a command of its own use the terminal.
 priv fn ag_identify(mut p: BtPaneEntry, home: str, procs: [AgProc]) needs { std.sys.Fs } {
     if sb_title_state(p.title).0 == .None && p.rest == .Awake {
         let job = ag_foreground(procs, p.shell_pid)
-        if (job is .None) || p.agent_pid > 0 && job != .Some(p.agent_pid) {
+        if p.agent_pid > 0 && job != .Some(p.agent_pid) {
+            let alive = false
+            for proc in procs { if proc.pid == p.agent_pid && proc.ppid == p.shell_pid { alive = true } }
+            let replaced = if job is .Some(pid) { ag_agent_of(home, procs, pid) is .Some(_) } else { false }
+            if alive && !replaced { return }
+            ag_forget(mut p)
+        }
+        if job is .None {
             ag_forget(mut p)
             return
         }
@@ -692,19 +727,9 @@ priv fn ag_identify(mut p: BtPaneEntry, home: str, procs: [AgProc]) needs { std.
     if p.agent_pid == 0 {
         let .Some(pid) = ag_foreground(procs, p.shell_pid) else { return }
         if p.agent is .None | .Some(.Claude) {
-            let started_s: u64 = 0
-            for proc in procs { if proc.pid == pid { started_s = proc.started_s } }
-            if ag_claude_id(home, pid, started_s) is .Some(id) {
-                p.agent = .Some(.Claude)
-                p.conv_id = id
-            } else {
-                // omp and pi register no conversation, so one started by hand is known by name only.
-                let named: Option<SsAgent> = .None
-                for proc in procs { if proc.pid == pid { named = proc.agent } }
-                if named is .None | .Some(.Claude) { return }
-                p.agent = named
-                p.conv_id = ""
-            }
+            let .Some((agent, id)) = ag_agent_of(home, procs, pid) else { return }
+            p.agent = .Some(agent)
+            p.conv_id = id
         }
         p.agent_pid = pid
     } else if p.agent == .Some(.Claude) {
@@ -730,6 +755,7 @@ priv fn ag_open_tab(mut app: BtApp, win_id: u64, cwd: str, command: str, agent: 
     let .Some(wi2) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     if app.wins[wi2].model.panes.len() != before + 1 { return }
     app.wins[wi2].model.panes[before].agent = agent
+    app.wins[wi2].model.panes[before].own_agent = agent is .Some(_)
     app.wins[wi2].model.panes[before].conv_id = id.clone()
     app.wins[wi2].model.panes[before].check_ns = now_ns.saturating_add(AG_START_NS)
     let mux_id = app.wins[wi2].model.panes[before].mux_id
@@ -826,12 +852,13 @@ priv fn ag_go_to_waiting(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u
 }
 
 /// Whether the agent in `p` must keep running. A title without a mark says nothing about it, then only
-/// Claude's own status does, and without the user asking, it has to say that Claude is idle.
+/// Claude's own status does. Without the user asking, that has to say idle, or be missing for an agent
+/// that Xenoterm started itself.
 priv fn ag_is_busy(p: BtPaneEntry, home: str, asked: bool) -> bool needs { std.sys.Fs } {
     let mark = sb_title_state(p.title).0
     if mark == .Working { return true }
     let status = if p.agent == .Some(.Claude) { ag_claude_field(home, p.agent_pid, "status") } else { "" }
-    status == "busy" || !asked && mark == .None && status != "idle"
+    status == "busy" || !asked && mark == .None && status != "idle" && !(p.own_agent && status.is_empty())
 }
 
 /// Stops the agent of a tab and keeps the tab. Returns why it did not, or an empty string. `asked`
@@ -874,7 +901,8 @@ priv fn ag_sleep_tab(mut app: BtApp, win_id: u64, tab: u64, mux: view BtMux, now
         return
     }
     let label = bt_auto_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[tab], tab)
-    let procs = ag_processes(app.wins[wi].model.panes[pi].shell_pid)
+    // The pid of a shell that ended can belong to another one by now.
+    let procs: Vec<AgProc> = if app.wins[wi].model.panes[pi].running { ag_processes(app.wins[wi].model.panes[pi].shell_pid, app.wins[wi].model.panes[pi].agent_pid) } else { [] }
     let refused = ag_stop(mut app.wins[wi].model.panes[pi], app.home, procs.view_of(), label, active, true, now_ns)
     app.wins[wi].model.dirty = true
     if !refused.is_empty() {
@@ -921,7 +949,7 @@ priv fn ag_wake_pane(mut app: BtApp, win_id: u64, pane: PaneId, force: bool, mux
     let .Some(command) = ag_resume_command(agent, id) else { return }
     if !fresh {
         // The shell may be starting up, or the user may have started something else in it.
-        let procs = ag_processes(app.wins[wi].model.panes[pi].shell_pid)
+        let procs = ag_processes(app.wins[wi].model.panes[pi].shell_pid, app.wins[wi].model.panes[pi].agent_pid)
         if ag_foreground(procs.view_of(), app.wins[wi].model.panes[pi].shell_pid) is .Some(_) { return }
     }
     if agent is .Claude && ag_running_elsewhere(app.home, id) is .Some(pid) {
@@ -930,6 +958,7 @@ priv fn ag_wake_pane(mut app: BtApp, win_id: u64, pane: PaneId, force: bool, mux
         return
     }
     app.wins[wi].model.panes[pi].rest = .Awake
+    app.wins[wi].model.panes[pi].own_agent = true
     app.wins[wi].model.panes[pi].check_ns = now_ns.saturating_add(AG_START_NS)
     app.wins[wi].model.dirty = true
     ag_type(mut app, app.wins[wi].model.panes[pi].mux_id, command, mux)
@@ -939,6 +968,7 @@ priv fn ag_wake_pane(mut app: BtApp, win_id: u64, pane: PaneId, force: bool, mux
 priv fn ag_lay_down(mut p: BtPaneEntry, saved: AgSavedPane) {
     if saved.agent is .None { return }
     p.agent = saved.agent
+    p.own_agent = true
     p.conv_id = saved.conv_id.clone()
     p.kept_title = saved.title.clone()
     p.draft = saved.draft.clone()
@@ -1009,11 +1039,22 @@ priv fn ag_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowH
                     app.wins[wi].model.dirty = true
                 }
             }
-            if !app.wins[wi].model.panes[pi].draft.is_empty() { ag_return_draft(mut app, wi, pi, mux) }
-            if std.os.target() is .MacOs && (app.wins[wi].model.panes[pi].agent is .None) {
+            if !app.wins[wi].model.panes[pi].running {
+                // The shell ended, and its pid can belong to another one by now.
+                if app.wins[wi].model.panes[pi].agent_pid > 0 && sb_title_state(app.wins[wi].model.panes[pi].title).0 == .None {
+                    ag_forget(mut app.wins[wi].model.panes[pi])
+                    app.wins[wi].model.dirty = true
+                }
+                continue
+            }
+            let in_job = true
+            if std.os.target() is .MacOs {
                 let job = ag_job(app.wins[wi].model.panes[pi].shell_pid)
+                in_job = job == app.wins[wi].model.panes[pi].agent_pid
                 ag_watch(mut app.wins[wi].model.panes[pi], job, now_ns)
             }
+            // A suspended agent can leave its input box on the screen, with the shell reading the keys.
+            if in_job && !app.wins[wi].model.panes[pi].draft.is_empty() { ag_return_draft(mut app, wi, pi, mux) }
             let check_ns = app.wins[wi].model.panes[pi].check_ns
             let check = check_ns != 0 && now_ns >= check_ns
             let doze = limit_ns > 0 && !in_front && app.wins[wi].model.panes[pi].rest == .Awake
@@ -1022,7 +1063,7 @@ priv fn ag_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowH
             if !check && !doze { continue }
             let known = app.wins[wi].model.panes[pi].agent_pid > 0 && sb_title_state(app.wins[wi].model.panes[pi].title).0 != .None
             // A list from `ps` covers every pane, the direct answer only this one.
-            if (doze || !known) && ((procs is .None) || std.os.target() is .MacOs) { procs = .Some(ag_processes(app.wins[wi].model.panes[pi].shell_pid)) }
+            if (doze || !known) && ((procs is .None) || std.os.target() is .MacOs) { procs = .Some(ag_processes(app.wins[wi].model.panes[pi].shell_pid, app.wins[wi].model.panes[pi].agent_pid)) }
             let shown = ag_shown(app.wins[wi].model.panes[pi])
             let list: [AgProc] = match procs { .Some(p) => p.view_of(), .None => [] }
             if check {

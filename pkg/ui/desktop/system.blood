@@ -55,6 +55,8 @@ pub extern service DesktopSys {
 
     @target(os = "macos", os = "linux", os = "windows")
     fn system_is_dark(mut out_dark: u32) -> i32 = "blood_ui_desktop_system_is_dark"
+
+    @target(os = "macos", os = "linux", os = "windows")
     fn reduces_motion(mut out_less: u32) -> i32 = "blood_ui_desktop_reduces_motion"
 
     @target(os = "macos", os = "linux", os = "windows")

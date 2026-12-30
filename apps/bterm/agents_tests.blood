@@ -290,6 +290,114 @@ test "a session file from an earlier process with the same pid is not this one's
     }
 }
 
+/// Half a second at a time, as `ag_tick` does it: watch, then look when a look is due. Returns the looks.
+priv fn agt_run(mut p: BtPaneEntry, job: u64, procs: [AgProc], from_s: u64, seconds: u64) -> u64 needs { std.sys.Fs } {
+    let looks: u64 = 0
+    for step in 0..seconds * 2 {
+        let now = from_s * 1000000000 + step * 500000000
+        ag_watch(mut p, job, now)
+        if p.check_ns == 0 || now < p.check_ns { continue }
+        p.check_ns = 0
+        looks += 1
+        ag_identify(mut p, "/h", procs)
+    }
+    looks
+}
+
+test "an agent is forgotten once it is gone, not while it is suspended or runs a command" {
+    let m = sbt_model(1)
+    m.panes[0].title = "notes"
+    m.panes[0].shell_pid = 5
+    let shell = ag_proc(5, 1, 5, 5, 1, "zsh")
+    let pi = ag_proc(7, 5, 7, 7, 1, "pi")
+    provide { std.sys.MemFs } {
+        let _ = agt_run(mut m.panes[0], 7, [pi], 1, 5)
+        assert m.panes[0].agent == .Some(.Pi) && m.panes[0].agent_pid == 7
+        // In front, nothing is looked up.
+        assert agt_run(mut m.panes[0], 7, [pi], 10, 60) == 0
+        // Its editor takes the terminal for a while.
+        let looks = agt_run(mut m.panes[0], 8, [pi, ag_proc(8, 7, 8, 8, 1, "vim")], 100, 60)
+        assert m.panes[0].agent == .Some(.Pi) && looks <= 9
+        // Ctrl+Z, then another program, then back.
+        let _ = agt_run(mut m.panes[0], 0, [ag_proc(7, 5, 7, 5, 1, "pi")], 200, 60)
+        assert m.panes[0].agent == .Some(.Pi) && sb_tab_state(m, 0) == .Idle
+        let _ = agt_run(mut m.panes[0], 9, [ag_proc(7, 5, 7, 9, 1, "pi"), ag_proc(9, 5, 9, 9, 1, "less")], 300, 20)
+        assert m.panes[0].agent == .Some(.Pi)
+        let _ = agt_run(mut m.panes[0], 7, [pi], 400, 5)
+        assert m.panes[0].agent == .Some(.Pi) && m.panes[0].check_ns == 0
+        // Another agent next to the suspended one takes over.
+        let _ = agt_run(mut m.panes[0], 11, [ag_proc(7, 5, 7, 11, 1, "pi"), ag_proc(11, 5, 11, 11, 1, "omp")], 500, 5)
+        assert m.panes[0].agent == .Some(.Omp) && m.panes[0].agent_pid == 11
+        // It ends and the shell sets no title.
+        m.panes[0].conv_id = "id-1"
+        let _ = agt_run(mut m.panes[0], 0, [shell], 600, 2)
+        assert m.panes[0].agent is .None && m.panes[0].conv_id == "" && sb_agent(m, 0) == ""
+        // Killed while suspended, with the prompt in front all along.
+        let _ = agt_run(mut m.panes[0], 7, [pi], 700, 5)
+        let _ = agt_run(mut m.panes[0], 0, [ag_proc(7, 5, 7, 5, 1, "pi")], 710, 5)
+        assert m.panes[0].agent == .Some(.Pi)
+        let _ = agt_run(mut m.panes[0], 0, [shell], 720, 13)
+        assert m.panes[0].agent is .None
+        // A new process with its pid somewhere else is not it.
+        let _ = agt_run(mut m.panes[0], 7, [pi], 800, 5)
+        let _ = agt_run(mut m.panes[0], 0, [ag_proc(7, 1, 7, 7, 1, "pi")], 810, 2)
+        assert m.panes[0].agent is .None
+    }
+}
+
+test "a job inside a nested shell keeps the growing pauses" {
+    let m = sbt_model(1)
+    m.panes[0].title = "nested"
+    m.panes[0].shell_pid = 5
+    provide { std.sys.MemFs } {
+        assert agt_run(mut m.panes[0], 9, [ag_proc(9, 7, 9, 9, 1, "vim")], 1, 60) <= 7
+        assert m.panes[0].agent is .None
+    }
+}
+
+test "a pane whose shell ended is left alone, whoever has its pid now" {
+    if !(std.os.target() is .MacOs) { return () }
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.wins[0].model.panes[0].title = "zsh"
+        app.wins[0].model.panes[0].running = false
+        app.wins[0].model.panes[0].agent = .Some(.Omp)
+        app.wins[0].model.panes[0].agent_pid = 7
+        app.wins[0].model.panes[0].check_ns = 5
+        ag_tick(mut app, mux, 1000)
+        assert app.wins[0].model.panes[0].agent is .None && app.wins[0].model.panes[0].check_ns == 5
+    }
+    }
+}
+
+test "an agent Xenoterm started sleeps on its own without a mark, one started by hand does not" {
+    provide { std.sys.MemFs } {
+        let m = sbt_model(1)
+        m.panes[0].title = "Fix"
+        m.panes[0].shell_pid = 5
+        ag_lay_down(mut m.panes[0], agt_saved(.Some(.Omp), "id-1", "/x", "Fix", ""))
+        assert m.panes[0].own_agent
+        m.panes[0].rest = .Awake
+        ag_identify(mut m.panes[0], "/h", [ag_proc(7, 5, 7, 7, 1, "omp")])
+        assert m.panes[0].agent_pid == 7 && sb_pane_state(m.panes[0]) == .Idle && !ag_is_busy(m.panes[0], "/h", false)
+        // A working mark or a busy Claude still keeps it awake.
+        m.panes[0].title = "◐ Fix"
+        assert ag_is_busy(m.panes[0], "/h", false)
+        m.panes[0].title = "Fix"
+        m.panes[0].agent = .Some(.Claude)
+        let made = try { std.sys.Fs.make_dir_all("/h/.claude/sessions")?; sbt_write("/h/.claude/sessions/7.json", "{\"status\":\"busy\"}")?; true } catch { _ => false }
+        assert made && ag_is_busy(m.panes[0], "/h", false)
+        // It ends, and the next one is started by hand.
+        ag_identify(mut m.panes[0], "/h", [])
+        ag_identify(mut m.panes[0], "/h", [ag_proc(8, 5, 8, 8, 1, "omp")])
+        assert m.panes[0].agent == .Some(.Omp) && !m.panes[0].own_agent && ag_is_busy(m.panes[0], "/h", false)
+    }
+}
+
 test "without a mark or a clear status an agent only sleeps when asked to" {
     provide { std.sys.MemFs } {
         let m = sbt_model(1)

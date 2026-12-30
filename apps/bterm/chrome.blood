@@ -253,6 +253,8 @@ priv struct BtPaneEntry {
     priv check_ns: u64 = 0,
     /// Foreground job last looked at for an agent, and the pause before the next look at it.
     priv seen_job: u64 = 0,
+    /// Xenoterm started or resumed the agent itself.
+    priv own_agent: bool = false,
     priv look_wait_ns: u64 = 0,
     /// Last time the agent worked or the user looked at it.
     priv quiet_ns: u64 = 0,
