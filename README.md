@@ -51,7 +51,8 @@ bash apps/bterm/scripts/package-mac.sh --dev --out target/xenoterm-dev   # build
 blood test apps/bterm/   # runs the tests
 ```
 
-Without `--dev` you get the release app. If `blood` is not in your `PATH`, add `--blood ~/.blood/bin/blood`.
+Without `--dev` you get the release app. `--universal --dmg` builds it for Apple silicon and Intel and packs it as a
+disk image. If `blood` is not in your `PATH`, add `--blood ~/.blood/bin/blood`.
 Features, keys and settings are in [apps/bterm](apps/bterm/README.md).
 
 ## Layout

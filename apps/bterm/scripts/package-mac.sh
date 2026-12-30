@@ -7,6 +7,8 @@
 # Options:
 #   --dev                  Build `Xenoterm Dev.app` (io.github.kevelopment.xenoterm.dev)
 #   --release              Require timestamped hardened-runtime signing (no ad-hoc/dev fallback)
+#   --universal            Build for Apple silicon and Intel, joined in one binary
+#   --dmg                  Also write `<out>/Xenoterm-<version>.dmg` and its `.sha256`
 #   --no-build             Reuse the existing staged binary at `<out>/bterm.stage`
 #   --stage-only <bin> <app.app>  Package an already-built binary into `<app.app>` without compiling
 #   --unsigned             Skip codesign (disallowed with --release; also reads BTERM_UNSIGNED=1)
@@ -65,6 +67,8 @@ validate_app_dest() {
 DEV_MODE=0
 RELEASE_MODE=0
 DO_BUILD=1
+UNIVERSAL=0
+DO_DMG=0
 UNSIGNED="${BTERM_UNSIGNED:-0}"
 STAGE_ONLY=0
 STAGE_BIN=""
@@ -85,6 +89,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dev) DEV_MODE=1; shift ;;
     --release) RELEASE_MODE=1; shift ;;
+    --universal) UNIVERSAL=1; shift ;;
+    --dmg) DO_DMG=1; shift ;;
     --no-build) DO_BUILD=0; shift ;;
     --unsigned) UNSIGNED=1; shift ;;
     --stage-only)
@@ -133,7 +139,7 @@ while [[ $# -gt 0 ]]; do
       require_nonempty "--sign-id" "$2"
       SIGN_ID="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)
       die_usage "unknown flag: $1" ;;
   esac
@@ -142,6 +148,7 @@ done
 [[ "$(uname -s)" == "Darwin" ]] || die "macOS (Darwin) is required to build Xenoterm.app"
 [[ "$DEV_MODE" == "1" && "$RELEASE_MODE" == "1" ]] && die_usage "--dev and --release are mutually exclusive"
 [[ "$STAGE_ONLY" == "1" && ( "$DO_INSTALL" == "1" || -n "$UPDATE_BIN" ) ]] && die_usage "--stage-only cannot be combined with --install or --update-bin"
+[[ "$STAGE_ONLY" == "1" && ( "$UNIVERSAL" == "1" || "$DO_DMG" == "1" ) ]] && die_usage "--stage-only cannot be combined with --universal or --dmg"
 [[ "$RELEASE_MODE" == "1" && "$UNSIGNED" == "1" ]] && die_usage "--release cannot be combined with --unsigned"
 [[ "$RELEASE_MODE" == "1" && "$SIGN_ID" == "-" ]] && die_usage "--release cannot use ad-hoc signing (--sign-id -)"
 
@@ -352,11 +359,19 @@ if [[ "$DO_BUILD" == "1" ]]; then
   resolve_blood
   mkdir -p "$OUT_DIR"
   export MACOSX_DEPLOYMENT_TARGET
-  BUILD_ARGS=(--db "$DB_DIR" build bterm.main -o "$BIN_STAGE")
-  if [[ "$DEV_MODE" == "1" ]]; then
-    BUILD_ARGS=(--db "$DB_DIR" build --dev bterm.main -o "$BIN_STAGE")
+  BUILD_ARGS=(build bterm.main)
+  [[ "$DEV_MODE" == "1" ]] && BUILD_ARGS=(build --dev bterm.main)
+  if [[ "$UNIVERSAL" == "1" ]]; then
+    PIDS=()
+    for arch in aarch64 x86_64; do
+      (cd "$REPO_ROOT" && "$BLOOD_BIN" --db "$DB_DIR-$arch" "${BUILD_ARGS[@]}" --target "$arch-apple-darwin" -o "$BIN_STAGE.$arch") &
+      PIDS+=("$!")
+    done
+    for pid in "${PIDS[@]}"; do wait "$pid" || die "a build for --universal failed"; done
+    lipo -create "$BIN_STAGE.aarch64" "$BIN_STAGE.x86_64" -output "$BIN_STAGE"
+  else
+    (cd "$REPO_ROOT" && "$BLOOD_BIN" --db "$DB_DIR" "${BUILD_ARGS[@]}" -o "$BIN_STAGE")
   fi
-  (cd "$REPO_ROOT" && "$BLOOD_BIN" "${BUILD_ARGS[@]}")
 elif [[ "$STAGE_ONLY" != "1" ]]; then
   mkdir -p "$OUT_DIR"
 fi
@@ -460,6 +475,21 @@ echo "packaged: $APP_DIR (id=$BUNDLE_ID, version=$APP_VERSION, sign=$SIGN_DESC)"
 
 if [[ "$STAGE_ONLY" == "1" ]]; then
   exit 0
+fi
+
+if [[ "$DO_DMG" == "1" ]]; then
+  DMG="$OUT_DIR/${DISPLAY_NAME// /-}-$APP_VERSION.dmg"
+  DMG_ROOT="$TMP_ROOT/dmg"
+  mkdir -p "$DMG_ROOT"
+  ditto "$APP_DIR" "$DMG_ROOT/$BUNDLE_NAME"
+  ln -s /Applications "$DMG_ROOT/Applications"
+  hdiutil create -quiet -ov -volname "$DISPLAY_NAME" -srcfolder "$DMG_ROOT" -fs HFS+ -format UDZO "$DMG"
+  if [[ "$SIGN_MODE" == "identity" ]]; then
+    codesign --force --timestamp --sign "$SIGN_ID" "$DMG"
+  fi
+  hdiutil verify -quiet "$DMG"
+  (cd "$OUT_DIR" && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
+  echo "disk image: $DMG"
 fi
 
 if [[ "$DO_INSTALL" == "1" ]]; then
