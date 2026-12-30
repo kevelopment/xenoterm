@@ -599,13 +599,13 @@ priv fn ag_is_answer(ev: ui.engine.HostEvent) -> bool {
         || ev.kind == ui.engine.EV_TEXT && ev.b >= 48 && ev.b <= 57
 }
 
-priv fn ag_report_blocked(mut app: BtApp, wi: u64, pi: u64, now_ns: u64) needs { ui.desktop.Host } {
-    let pane = app.wins[wi].model.panes[pi].id
-    app.wins[wi].model.panes[pi].blocked = true
-    app.wins[wi].model.dirty = true
-    bt_alert_pane(mut app.wins[wi].model, pane, now_ns)
-    if app.wins[wi].model.is_focused { return }
-    let (_, title) = sb_title_state(app.wins[wi].model.panes[pi].title)
+priv fn ag_report_blocked(mut win: BtWin, pi: u64, now_ns: u64) needs { ui.desktop.Host } {
+    let pane = win.model.panes[pi].id
+    win.model.panes[pi].blocked = true
+    win.model.dirty = true
+    bt_alert_pane(mut win.model, pane, now_ns)
+    if win.model.is_focused { return }
+    let (_, title) = sb_title_state(win.model.panes[pi].title)
     let _ = try {
         ui.desktop.notify(ui.desktop.Notification { title: "An agent needs you", body: title, identifier: .Some("xeno-pane-${ly_pane_raw(pane)}") })?
         true

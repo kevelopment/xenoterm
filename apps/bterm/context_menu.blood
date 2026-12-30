@@ -123,17 +123,26 @@ priv fn cm_tab_menu(m: BtWinModel, i: u64, km: BtKeymap) -> ui.Menu<CmPick> {
     menu
 }
 
+/// The local file or folder a `file:` link means, checked like the folder a shell reports.
+priv fn cm_file_of(uri: str, local_host: str) -> Option<str> {
+    match bt_decode_osc7_cwd(uri, false, local_host) { .Some(path) => if path.starts_with("/") { .Some(path) } else { .None }, .None => .None }
+}
+
 priv fn cm_link_text(link: ui.terminal.LinkTarget) -> str {
     match link { .Url(uri) => uri.clone(), .File { path, .. } => path.clone() }
 }
 
-priv fn cm_pane_menu(p: BtPaneEntry, tab: LyTab, link: Option<ui.terminal.LinkTarget>, km: BtKeymap) -> ui.Menu<CmPick> {
+priv fn cm_pane_menu(p: BtPaneEntry, tab: LyTab, link: Option<ui.terminal.LinkTarget>, km: BtKeymap, local_host: str) -> ui.Menu<CmPick> {
     let menu = ui.Menu.new<CmPick>()
     if link is .Some(target) {
         let plain = cm_is_line(cm_link_text(target))
         match target {
             .Url(uri) => {
-                cm_add(mut menu, km, "Open Link", .OpenLink, .Unbound, ui.terminal.is_safe_uri_scheme(uri))
+                if uri.len() >= 5 && std.text.eq_ignore_ascii_case(uri[0..5], "file:") {
+                    cm_add(mut menu, km, "Reveal in Finder", .OpenLink, .Unbound, !p.is_remote && !(cm_file_of(uri, local_host) is .None))
+                } else {
+                    cm_add(mut menu, km, "Open Link", .OpenLink, .Unbound, ui.terminal.is_safe_uri_scheme(uri))
+                }
                 cm_add(mut menu, km, "Copy Link", .CopyLink, .Unbound, plain)
             }
             .File { .. } => {
@@ -186,7 +195,7 @@ priv fn cm_show(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowH
             let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
             let .Some(at) = ly_find_pane(app.wins[wi].model.ws, pane) else { return }
             link = cm_link_at(mut app.wins[wi], pi, press.x, press.y, now_ns)
-            cm_pane_menu(app.wins[wi].model.panes[pi], app.wins[wi].model.ws.tabs[at.tab_idx], link, app.keymap)
+            cm_pane_menu(app.wins[wi].model.panes[pi], app.wins[wi].model.ws.tabs[at.tab_idx], link, app.keymap, app.local_host)
         }
     }
     let wire = menu.encode_bytes()
@@ -254,7 +263,11 @@ priv fn cm_run_pane(mut app: BtApp, wi: u64, pane: PaneId, pick: CmPick, link: O
     }
     let action: BtAction = match pick {
         .OpenLink => {
-            if link is .Some(target) { dm_open_link(target, !app.wins[wi].model.panes[pi].is_remote) }
+            if link is .Some(target) {
+                let file: Option<str> = match target { .Url(uri) => cm_file_of(uri, app.local_host), .File { .. } => .None }
+                let what: ui.terminal.LinkTarget = match move file { .Some(path) => .File { path, line: .None, col: .None }, .None => target.clone() }
+                dm_open_link(what, !app.wins[wi].model.panes[pi].is_remote)
+            }
             return
         }
         .CopyLink => {
@@ -366,9 +379,6 @@ priv fn cm_move_to_window(mut app: BtApp, win_id: u64, i: u64, mux: view BtMux, 
     bt_step_present_window(mut app.wins[ni], now_ns, false, true)
 }
 
-/// Once this many actions wait for the menu to close, output waits in the worker too.
-priv const CM_MAX_HELD: u64 = 4096
-
 /// What keeps running while a native menu is open. AppKit holds the main thread until it closes.
 priv struct CmOpen {
     wins: Vec<BtWin>,
@@ -377,24 +387,30 @@ priv struct CmOpen {
     limits: ui.terminal.KittyTransferLimits,
     base_ns: u64,
     first_ns: u64,
-    /// Exits can close the window of the menu, and other actions need the whole app, so both wait.
+    cfg: BtConfig,
+    local_host: str,
+    /// Exits can close the window of the menu, and a question opens a dialog, so both wait. There is at
+    /// most one question per window and two events per pane.
     exits: Vec<BtMuxEvent>,
-    actions: Vec<(u64, PaneId, Vec<ui.terminal.PaneAction>)>,
+    questions: Vec<(u64, PaneId, str)>,
+    /// The pointer keeps its shape over the menu.
+    sync_cursor: bool,
 }
 
 @c_fn("xeno_menu_tick")
-pub fn cm_menu_tick(_host: u64, ev: ui.engine.HostEvent, box_id: u64) -> u64 needs { ui.WindowHost, ui.terminal.KittyTransferSys } {
+pub fn cm_menu_tick(_host: u64, ev: ui.engine.HostEvent, box_id: u64) -> u64 needs { ui.WindowHost, ui.desktop.DesktopSys, ui.terminal.KittyTransferSys } {
     if box_id == 0 { return 0 }
     let open: CmOpen = std.hot.box_take<CmOpen>(box_id)
     if open.first_ns == 0 { open.first_ns = ev.t_ns }
-    cm_tick(mut open, open.base_ns + ev.t_ns.saturating_sub(open.first_ns))
+    // AppKit calls this, so what `main` provides has to come from here. A logger cannot.
+    provide { ui.desktop.Host.Live, std.Log.Null } { cm_tick(mut open, open.base_ns + ev.t_ns.saturating_sub(open.first_ns)) }
     std.hot.box_put<CmOpen>(box_id, move open)
     1
 }
 
 /// Feeds and draws the terminals once, as the main loop does.
-priv fn cm_tick(mut open: CmOpen, now_ns: u64) needs { ui.WindowHost, ui.terminal.KittyTransferSys } {
-    let events: Vec<BtMuxEvent> = if open.actions.len() < CM_MAX_HELD { bt_mux_drain_events(open.shared, open.waker) } else { [] }
+priv fn cm_tick(mut open: CmOpen, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, std.Log, ui.terminal.KittyTransferSys } {
+    let events: Vec<BtMuxEvent> = bt_mux_drain_events(open.shared, open.waker)
     for ev in move events {
         match move ev {
             .Output { mux_id, bytes } => {
@@ -404,7 +420,13 @@ priv fn cm_tick(mut open: CmOpen, now_ns: u64) needs { ui.WindowHost, ui.termina
                 let actions: Vec<ui.terminal.PaneAction> = []
                 open.wins[wi].model.panes[pi].state.feed_local_deferred(bytes.view_of(), now_ns, open.limits, mut actions)
                 if !bt_pane_in_active_tab(open.wins[wi].model.ws, pane) && ly_set_unread(mut open.wins[wi].model.ws, pane, true) { open.wins[wi].model.dirty = true }
-                cm_hold(mut open, wi, pi, move actions)
+                cm_apply(mut open, wi, pi, move actions, now_ns)
+            }
+            .Password { mux_id, enabled } => {
+                let .Some((win_id, pane)) = bt_find_pane_by_mux(open.wins.view_of(), mux_id) else { continue }
+                let .Some(wi) = bt_find_win_idx(open.wins.view_of(), win_id) else { continue }
+                let .Some(pi) = bt_find_pane_idx(open.wins[wi].model.panes.view_of(), pane) else { continue }
+                open.wins[wi].model.panes[pi].state.set_password_input(enabled)
             }
             other => open.exits.push(move other),
         }
@@ -413,27 +435,36 @@ priv fn cm_tick(mut open: CmOpen, now_ns: u64) needs { ui.WindowHost, ui.termina
         for pi in 0..open.wins[wi].model.panes.len() {
             let actions: Vec<ui.terminal.PaneAction> = []
             open.wins[wi].model.panes[pi].state.tick(now_ns, mut actions)
-            cm_hold(mut open, wi, pi, move actions)
+            cm_apply(mut open, wi, pi, move actions, now_ns)
         }
+        bt_expire_notes(mut open.wins[wi], now_ns)
         bt_step_present_window(mut open.wins[wi], now_ns, false, false)
     }
 }
 
-/// Sends replies right away, since programs wait for them. The rest waits for the menu to close.
-priv fn cm_hold(mut open: CmOpen, wi: u64, pi: u64, move actions: Vec<ui.terminal.PaneAction>) {
-    let rest: Vec<ui.terminal.PaneAction> = []
+/// Runs `actions` as the app would. A question about the clipboard waits for the menu to close. Only the
+/// first one of a window is ever asked, so no more than that is kept.
+priv fn cm_apply(mut open: CmOpen, wi: u64, pi: u64, move actions: Vec<ui.terminal.PaneAction>, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, std.Log } {
+    let (win_id, pane) = (open.wins[wi].model.win_id, open.wins[wi].model.panes[pi].id)
     let mux_id = open.wins[wi].model.panes[pi].mux_id
     for act in move actions {
-        match move act {
+        let .Some(rest) = bt_apply_pane_action(mut open.wins[wi], pi, move act, open.cfg, open.local_host, now_ns, mut open.sync_cursor) else { continue }
+        match move rest {
             .SendBytes(bytes) => bt_mux_push_cmd(open.shared, open.waker, .Send { mux_id, bytes: move bytes }),
-            other => rest.push(move other),
+            .ResizePty { size, pixels } => bt_mux_push_cmd(open.shared, open.waker, .Resize { mux_id, size, pixels }),
+            .CopyText(text) => {
+                let asked = false
+                for q in open.questions { if q.0 == win_id { asked = true } }
+                if !asked && ly_active_pane(open.wins[wi].model.ws) == .Some(pane) { open.questions.push((win_id, pane, move text)) }
+            }
+            // Links are opened and pastes asked for by input only, which waits in the host.
+            _ => {}
         }
     }
-    if rest.len() > 0 { open.actions.push((open.wins[wi].model.win_id, open.wins[wi].model.panes[pi].id, move rest)) }
 }
 
 /// Shows a native menu and returns the id of the chosen item, or 0. The terminals keep running.
-priv fn cm_show_native(mut app: BtApp, host: u64, wire: [u8], x: f32, y: f32, mux: view BtMux, now_ns: u64) -> u64 needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, BtWinHostSys, std.sys.Poll, std.os.Libc, std.Log } {
+priv fn cm_show_native(mut app: BtApp, host: u64, wire: [u8], x: f32, y: f32, mux: view BtMux, now_ns: u64) -> u64 needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, BtWinHostSys, std.sys.Clock, std.sys.Poll, std.os.Libc, std.Log } {
     if !(std.os.target() is .MacOs) { return 0 }
     let x16 = (x * 16.0).to_i64()
     let y16 = (y * 16.0).to_i64()
@@ -444,7 +475,7 @@ priv fn cm_show_native(mut app: BtApp, host: u64, wire: [u8], x: f32, y: f32, mu
     bt_mux_set_hosts(shared, [])
     let boxed = std.hot.try_box_new<CmOpen>(CmOpen {
         wins: std.mem.replace(mut app.wins, []), shared: shared.share(), waker: waker.share(), limits: app.kitty_limits.clone(),
-        base_ns: now_ns, first_ns: 0, exits: [], actions: [],
+        base_ns: now_ns, first_ns: 0, cfg: app.cfg.clone(), local_host: app.local_host.clone(), exits: [], questions: [], sync_cursor: false,
     })
     let (open, id): (CmOpen, u64) = match move boxed {
         .Ok(box_id) => {
@@ -453,11 +484,21 @@ priv fn cm_show_native(mut app: BtApp, host: u64, wire: [u8], x: f32, y: f32, mu
         }
         .Err(unboxed) => (move unboxed, BtWinHostSys.show_menu(host, wire, x16, y16, .None, 0)),
     }
-    let CmOpen { wins, shared: s2, waker: w2, exits, actions, .. } = move open
+    // The menu may have been open for long.
+    cm_finish(mut app, move open, mux, std.sys.Clock.now())
+    id
+}
+
+/// Gives the windows back to the app once the menu is closed and handles what waited for that.
+priv fn cm_finish(mut app: BtApp, move open: CmOpen, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, std.sys.Poll, std.os.Libc, std.Log } {
+    let CmOpen { wins, shared: s2, waker: w2, exits, questions, sync_cursor, .. } = move open
     app.wins = move wins
     bt_mux_release(.Active { shared: move s2, waker: move w2 })
     bt_sync_mux_hosts(app, mux, 0)
-    for (win_id, pane, list) in move actions { bt_dispatch_pane_actions(mut app, win_id, pane, mut list, mux, now_ns, false, false) }
+    if sync_cursor { for wi in 0..app.wins.len() { bt_sync_cursor_and_ime(mut app.wins[wi], false) } }
+    for (win_id, pane, text) in move questions {
+        let ask: Vec<ui.terminal.PaneAction> = [.CopyText(move text)]
+        bt_dispatch_pane_actions(mut app, win_id, pane, mut ask, mux, now_ns, false, false)
+    }
     bt_apply_mux_events(mut app, move exits, mux, now_ns)
-    id
 }

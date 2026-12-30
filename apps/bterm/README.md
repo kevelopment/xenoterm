@@ -107,7 +107,9 @@ blood build --dev bterm.main -o /tmp/bterm
 - **Right-click menus (macOS):** a right click or `Ctrl`+click on a tab offers renaming, splitting, moving, duplicating,
   sleeping and closing it, without switching to it first. A right click in a terminal offers the link under the pointer, copy,
   paste, select all, find, splits and closing the pane. A program that uses the mouse keeps the right click;
-  hold `Shift` for the menu. Terminals keep running and drawing while a menu is open.
+  hold `Shift` for the menu. Terminals keep running and drawing while a menu is open,
+  and titles, notifications and clipboard writes go on. Only a pane whose program ended, and the question before
+  a clipboard write, wait until the menu is closed.
 - **Move to New Window:** in the tab menu, and as "Move Tab to New Window" in the palette (`move_tab_to_new_window` in `[keys]`,
   unbound by default) on every platform. Splits, scrollback, name, agent state and running programs move along.
 - **Agents:** `Cmd+K` (`Ctrl+Shift+K` elsewhere) opens the launcher: start an installed agent in the

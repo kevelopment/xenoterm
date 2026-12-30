@@ -63,18 +63,18 @@ test "the tab menu follows the state of the tab and where the tabs are" {
 test "the terminal menu offers links and copying only where they apply" {
     let km = km_default(.MacOs)
     let m = sbt_model(1)
-    let plain = cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .None, km))
+    let plain = cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .None, km, "mac"))
     assert plain == "!Copy\nPaste\nSelect All\n-\nFind…\nClear Scrollback\n-\nSplit Right\nSplit Down\n-\nClose Pane\n"
-    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.Url("https://a.b")), km)).starts_with("Open Link\nCopy Link\n-\n!Copy\n")
-    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.Url("javascript:x")), km)).starts_with("!Open Link\nCopy Link\n")
-    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.Url("https://a.b/\nrm")), km)).starts_with("!Open Link\n!Copy Link\n")
+    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.Url("https://a.b")), km, "mac")).starts_with("Open Link\nCopy Link\n-\n!Copy\n")
+    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.Url("javascript:x")), km, "mac")).starts_with("!Open Link\nCopy Link\n")
+    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.Url("https://a.b/\nrm")), km, "mac")).starts_with("!Open Link\n!Copy Link\n")
     m.panes[0].is_remote = true
-    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.File { path: "/x", line: .None, col: .None }), km)).starts_with("!Reveal in Finder\nCopy Path\n")
+    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.File { path: "/x", line: .None, col: .None }), km, "mac")).starts_with("!Reveal in Finder\nCopy Path\n")
     let actions: Vec<ui.terminal.PaneAction> = []
     m.panes[0].state.feed("one\r\ntwo\r\n\r\n", 0, mut actions)
     m.panes[0].state.select_all()
     assert m.panes[0].state.term.selected_text().trim() == "one\ntwo"
-    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .None, km)).starts_with("Copy\n")
+    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .None, km, "mac")).starts_with("Copy\n")
 }
 
 test "items show the shortcuts of the current keymap" {
@@ -312,39 +312,145 @@ test "running processes survive the move and answer in the new window" {
     } }
 }
 
-test "terminals keep running while the menu is open and the rest waits until it closes" {
+/// An app with three tabs of one pane (mux ids 10 to 12, the last one active) while a menu is open.
+priv fn cmt_open(mut app: BtApp) -> Option<CmOpen> needs { std.sys.Poll, std.Log } {
+    for i in 0..3 { app.wins[0].model.panes[i].mux_id = 10 + i }
+    let poller = std.sys.Poll.open() ?? { return .None }
+    let waked: Result<std.sys.Waker, std.sys.IoError> = try { .Ok(poller.waker(bt_MUX_WAKER_TOKEN)?) } catch { err => .Err(err) }
+    let waker = match move waked {
+        .Ok(w) => move w,
+        .Err(_) => { dm_close_poller(mut poller); return .None }
+    }
+    .Some(CmOpen {
+        wins: std.mem.replace(mut app.wins, []), shared: bt_mux_new_shared(move poller, 0), waker: move waker,
+        limits: ui.terminal.KittyTransferLimits.none(), base_ns: 1000, first_ns: 0, cfg: app.cfg.clone(), local_host: "mac",
+        exits: [], questions: [], sync_cursor: false,
+    })
+}
+
+priv fn cmt_output(open: CmOpen, mux_id: u64, text: str) {
+    let queue: Vec<BtMuxEvent> = []
+    bt_mux_push_output_slice(mut queue, mux_id, std.bytes.of_str(text).view_of())
+    std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(open.shared, |mut st: Vec<BtMuxShared>| { st[0].events.append_move(move queue) })
+}
+
+priv const CMT_S: u64 = 1000000000
+
+test "terminals and their agents keep running while the menu is open" {
     provide { tls.Disabled, ui.terminal.KittyTransferSys } { provide { MultiPaneLayers } { provide { std.sys.Poll.Live } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
         let .Some(app) = rnt_app() else { assert false; return }
         defer bt_consume_app(move app)
-        for i in 0..3 { app.wins[0].model.panes[i].mux_id = 10 + i }
-        let poller = std.sys.Poll.open() ?? { assert false; return }
-        let waked: Result<std.sys.Waker, std.sys.IoError> = try { .Ok(poller.waker(bt_MUX_WAKER_TOKEN)?) } catch { err => .Err(err) }
-        let waker = match move waked {
-            .Ok(w) => move w,
-            .Err(_) => { dm_close_poller(mut poller); assert false; return }
-        }
-        let shared = bt_mux_new_shared(move poller, 0)
-        let queue: Vec<BtMuxEvent> = []
-        bt_mux_push_output_slice(mut queue, 10, std.bytes.of_str("back\x1b[6n").view_of())
-        bt_mux_push_output_slice(mut queue, 12, std.bytes.of_str("front\x1b]2;Named\x07").view_of())
-        queue.push(.StreamClosed { mux_id: 11 })
-        std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut st: Vec<BtMuxShared>| { st[0].events.append_move(move queue) })
-        let open = CmOpen {
-            wins: std.mem.replace(mut app.wins, []), shared: move shared, waker: move waker, limits: ui.terminal.KittyTransferLimits.none(),
-            base_ns: 1000, first_ns: 0, exits: [], actions: [],
-        }
-        cm_tick(mut open, 2000)
+        app.cfg.bell_visual = true
+        let .Some(open) = cmt_open(mut app) else { assert false; return }
+        cmt_output(open, 10, "back\x1b[6n\x1b]2;◐ Fix it\x07\x1b]7;file://mac/tmp\x07\x1b]7;file://elsewhere/x\x07")
+        cmt_output(open, 12, "front\x1b]2;Named\x07\x07")
+        std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(open.shared, |mut st: Vec<BtMuxShared>| {
+            st[0].events.push(.Password { mux_id: 12, enabled: true })
+            st[0].events.push(.Exited { mux_id: 11, exit_status: pty.ExitStatus.Exited(0), status: "" })
+        })
+        cm_tick(mut open, 100 * CMT_S)
         // These panes are two cells wide.
         assert dmtm_pane_text(open.wins[0].model.panes[0].state, 1) == "ba\n" && dmtm_pane_text(open.wins[0].model.panes[2].state, 1) == "on\n"
         assert open.wins[0].model.ws.tabs[0].unread && !open.wins[0].model.ws.tabs[2].unread
-        // The answer to a query went out, and the title waits like the exit does.
+        // The answer to a query went out.
         let sent = std.sync.Shared.with_mutex<Vec<BtMuxShared>, u64>(open.shared, |mut st: Vec<BtMuxShared>| -> u64 { st[0].cmds.len() })
-        std.test.assert_msg(sent == 1 && open.actions.len() == 1 && open.exits.len() == 1, "sent ${sent}, held ${open.actions.len()}, exits ${open.exits.len()}")
-        assert open.wins[0].model.panes[2].title != "Named"
-        let CmOpen { wins, shared: s2, waker: w2, .. } = move open
-        app.wins = move wins
-        bt_mux_release(.Active { shared: move s2, waker: move w2 })
+        assert sent == 1
+        assert open.wins[0].model.panes[2].title == "Named" && open.wins[0].model.panes[2].state.is_password_input()
+        assert open.wins[0].model.panes[0].title == "◐ Fix it" && open.wins[0].model.panes[0].cwd == "/tmp"
+        // Times are those of the event, so a flash ends while the menu is open.
+        assert open.wins[0].model.bell_flash && open.wins[0].bell_until_ns > 100 * CMT_S
+        cm_tick(mut open, 101 * CMT_S)
+        assert !open.wins[0].model.bell_flash
+        // The agent stops, asks, and goes on: each step counts as it happens.
+        cmt_output(open, 10, "\x1b]2;✳ Fix it\x07")
+        cm_tick(mut open, 200 * CMT_S)
+        assert open.wins[0].model.ws.tabs[0].alerts == 1 && open.wins[0].model.panes[0].quiet_ns == 200 * CMT_S
+        cmt_output(open, 10, "\x1b]777;notify;${AG_REPORT_TITLE};${AG_REPORT_BLOCKED}\x07")
+        cm_tick(mut open, 300 * CMT_S)
+        assert open.wins[0].model.ws.tabs[0].alerts == 2 && open.wins[0].model.panes[0].blocked
+        cmt_output(open, 10, "\x1b]2;◐ Fix it\x07\x1b]2;✳ Fix it\x07\x1b]9;done\x07")
+        cm_tick(mut open, 400 * CMT_S)
+        assert open.wins[0].model.ws.tabs[0].alerts == 3 && !open.wins[0].model.panes[0].blocked
+        // Only the exit waited.
+        assert open.exits.len() == 1 && open.questions.len() == 0 && open.wins[0].model.ws.tabs.len() == 3
+        cm_finish(mut app, move open, mux, 500 * CMT_S)
+        assert app.wins.len() == 1 && app.wins[0].model.ws.tabs.len() == 2 && app.wins[0].model.panes[0].title == "✳ Fix it"
     } } }
+}
+
+test "behind an open menu every notification is posted in order and one clipboard question waits" {
+    provide { tls.Disabled, ui.terminal.KittyTransferSys } { provide { MultiPaneLayers } { provide { std.sys.Poll.Live } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for policy in [BtClipboardPolicy.Allow, .Deny, .Ask] {
+            let .Some(app) = rnt_app() else { assert false; return }
+            defer bt_consume_app(move app)
+            app.cfg.clipboard_write = policy
+            let .Some(open) = cmt_open(mut app) else { assert false; return }
+            let from = ui.desktop.MemoryDesktopCtrl.notifications().len()
+            // A pane behind may write but not ask.
+            cmt_output(open, 10, "\x1b]52;c;YmVoaW5k\x07")
+            for i in 0..50 { cmt_output(open, 12, "\x1b]9;note ${i}\x07") }
+            cmt_output(open, 12, "\x1b]52;c;Zmlyc3Q=\x07\x1b]52;c;bGFzdA==\x07")
+            cm_tick(mut open, CMT_S)
+            let notes = ui.desktop.MemoryDesktopCtrl.notifications()
+            assert notes.len() == from + 50
+            for i in 0..50 { assert notes[from + i].body == "note ${i}" }
+            // A write goes out at once. Windows without a screen drop it, so only the question shows here.
+            assert open.questions.len() == (if policy == .Ask { 1 } else { 0 })
+            cm_finish(mut app, move open, mux, 2 * CMT_S)
+            assert (app.wins[0].model.overlay is .Confirm { .. }) == (policy == .Ask)
+            assert app.wins[0].pending_clipboard == (if policy == .Ask { "first" } else { "" })
+        }
+    } } }
+}
+
+test "a flood behind an open menu keeps nothing but the last state" {
+    provide { tls.Disabled, ui.terminal.KittyTransferSys } { provide { MultiPaneLayers } { provide { std.sys.Poll.Live } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.cfg.clipboard_write = .Ask
+        let .Some(open) = cmt_open(mut app) else { assert false; return }
+        // More ticks with a title than the menu once held before it stopped the terminals.
+        for i in 0..5000 {
+            cmt_output(open, 12, "\x07\x1b]2;title ${i}\x07\x1b]7;file://mac/${i}\x07\x1b]52;c;Zmlyc3Q=\x07")
+            cm_tick(mut open, (1 + i) * CMT_S)
+        }
+        assert open.wins[0].model.panes[2].title == "title 4999" && open.wins[0].model.panes[2].cwd == "/4999"
+        assert open.questions.len() == 1 && open.exits.len() == 0
+        cm_finish(mut app, move open, mux, 5001 * CMT_S)
+    } } }
+}
+
+test "a file link is revealed only when it is local and allowed" {
+    let km = km_default(.MacOs)
+    let m = sbt_model(1)
+    for (uri, on) in [
+        ("file:///etc/hosts", true), ("file://mac/a%20b", true), ("file://localhost/x", true), ("file://elsewhere/x", false),
+        ("file:/etc/hosts", false), ("FILE:///etc/hosts", false), ("file://mac", false), ("file:///a%0ab", false), ("file:///a%zz", false), ("file:", false),
+    ] {
+        let items = cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.Url(uri.clone())), km, "mac"))
+        std.test.assert_msg(items.starts_with(if on { "Reveal in Finder\nCopy Link\n" } else { "!Reveal in Finder\nCopy Link\n" }), "${uri}: ${items}")
+    }
+    m.panes[0].is_remote = true
+    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.Url("file:///etc/hosts")), km, "mac")).starts_with("!Reveal in Finder\n")
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.local_host = "mac"
+        let pane = app.wins[0].model.panes[2].id
+        for uri in ["file://mac/a%20b", "file://elsewhere/x"] { cm_run_pane(mut app, 0, pane, .OpenLink, .Some(.Url(uri.clone())), mux, 1000) }
+        app.wins[0].model.panes[2].is_remote = true
+        cm_run_pane(mut app, 0, pane, .OpenLink, .Some(.Url("file:///etc/hosts")), mux, 1000)
+        let shown = ui.desktop.MemoryDesktopCtrl.revealed_files()
+        assert shown.len() == 1 && shown[0] == "/a b" && ui.desktop.MemoryDesktopCtrl.opened_urls().len() == 0
+    } }
 }
 
 test "without a window on screen no menu opens" {

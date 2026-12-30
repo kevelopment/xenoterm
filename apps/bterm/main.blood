@@ -3325,6 +3325,80 @@ priv fn bt_sync_dock_badge(mut app: BtApp) needs { ui.desktop.Host } {
     let _ = try { ui.desktop.set_dock_badge(label)?; true } catch { _ => false }
 }
 
+/// Runs what an action does to its own window, also while a menu holds up the app. Returns an action
+/// that needs the app.
+priv fn bt_apply_pane_action(
+    mut win: BtWin,
+    pi: u64,
+    move act: ui.terminal.PaneAction,
+    cfg: BtConfig,
+    local_host: str,
+    now_ns: u64,
+    mut sync_cursor: bool,
+) -> Option<ui.terminal.PaneAction> needs { ui.WindowHost, ui.desktop.Host, std.Log } {
+    let pane_id: PaneId = win.model.panes[pi].id
+    let is_windows: bool = std.os.target() is .Windows
+    match move act {
+        .CopyText(text) => {
+            match cfg.clipboard_write {
+                .Allow => { let _ = win.sh.clipboard_write(text) }
+                .Deny => {}
+                .Ask => return .Some(.CopyText(move text)),
+            }
+        }
+        .Bell => {
+            bt_alert_pane(mut win.model, pane_id, now_ns)
+            if cfg.bell_visual {
+                win.model.bell_flash = true
+                win.bell_until_ns = now_ns.saturating_add(bt_BELL_FLASH_NS)
+                win.model.dirty = true
+            }
+            if cfg.bell_haptic {
+                let _ = win.sh.haptic(ui.HAPTIC_GENERIC)
+            }
+        }
+        .OscExt(ext) => {
+            if ag_is_report(ext) {
+                if !win.model.panes[pi].blocked { ag_report_blocked(mut win, pi, now_ns) }
+            } else if !apply_workspace_osc_ext(mut win.model, pane_id, pi, ext, mut sync_cursor) {
+                let posts: bool = match ext {
+                    .Notification { .. } => true,
+                    .KittyNotification { notification, .. } => notification.payload_type != "close",
+                    _ => false,
+                }
+                if posts { bt_alert_pane(mut win.model, pane_id, now_ns) }
+                dm_handle_osc_ext(ext, mut win.model.panes[pi].notif_buf)
+            }
+        }
+        .TitleChanged(raw_title) => {
+            let next_title: str = dm_sanitize_title(raw_title)
+            if next_title != win.model.panes[pi].title {
+                // An agent that stops working has finished or needs an answer.
+                let was: SbState = sb_title_state(win.model.panes[pi].title).0
+                let state: SbState = sb_title_state(next_title).0
+                if was == .Working && state == .Idle { bt_alert_pane(mut win.model, pane_id, now_ns) }
+                ag_note_title(mut win.model.panes[pi], was, state, now_ns)
+                win.model.panes[pi].title = move next_title
+                win.model.dirty = true
+                bt_sync_native_title(mut win)
+            }
+        }
+        .CwdChanged(raw_cwd) => {
+            if bt_decode_osc7_cwd(raw_cwd, is_windows, local_host) is .Some(dir) {
+                if dir != win.model.panes[pi].cwd {
+                    win.model.panes[pi].cwd = dir.clone()
+                    win.model.panes[pi].repo_stale = true
+                    win.model.dirty = true
+                    bt_sync_native_title(mut win)
+                }
+            }
+        }
+        .TmuxControl(_) => {}
+        other => return .Some(move other),
+    }
+    .None
+}
+
 priv fn bt_dispatch_pane_actions(
     mut app: BtApp,
     win_id: u64,
@@ -3338,7 +3412,6 @@ priv fn bt_dispatch_pane_actions(
     if actions.len() == 0u64 {
         return
     }
-    let is_windows: bool = std.os.target() is .Windows
     let sync_cursor = false
     let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
     for act in move drained {
@@ -3346,7 +3419,12 @@ priv fn bt_dispatch_pane_actions(
         let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { break }
         let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
         let is_remote: bool = app.wins[wi].model.panes[pi].is_remote
-        match move act {
+        if from_user && act is .CopyText(text) {
+            let _ = app.wins[wi].sh.clipboard_write(text)
+            continue
+        }
+        let .Some(rest) = bt_apply_pane_action(mut app.wins[wi], pi, move act, app.cfg, app.local_host, now_ns, mut sync_cursor) else { continue }
+        match move rest {
             .SendBytes(bytes) => {
                 bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
             }
@@ -3354,20 +3432,10 @@ priv fn bt_dispatch_pane_actions(
                 bt_resize_pty(mut app, mux_id, size, pixels, mux)
             }
             .CopyText(text) => {
-                if from_user {
-                    let _ = app.wins[wi].sh.clipboard_write(text)
-                } else {
-                    match app.cfg.clipboard_write {
-                        .Allow => { let _ = app.wins[wi].sh.clipboard_write(text) }
-                        .Deny => {}
-                        .Ask => {
-                            let is_active: bool = ly_active_pane(app.wins[wi].model.ws) == .Some(pane_id)
-                            if (app.wins[wi].model.overlay is BtOverlay.None) && is_active {
-                                app.wins[wi].pending_clipboard = text.clone()
-                                present_confirm(mut app, wi, BtConfirmKind.ClipboardWrite, 0u64, bt_clipboard_preview(text))
-                            }
-                        }
-                    }
+                let is_active: bool = ly_active_pane(app.wins[wi].model.ws) == .Some(pane_id)
+                if (app.wins[wi].model.overlay is BtOverlay.None) && is_active {
+                    app.wins[wi].pending_clipboard = text.clone()
+                    present_confirm(mut app, wi, BtConfirmKind.ClipboardWrite, 0u64, bt_clipboard_preview(text))
                 }
             }
             .RequestPaste => {
@@ -3385,57 +3453,10 @@ priv fn bt_dispatch_pane_actions(
                     }
                 }
             }
-            .Bell => {
-                bt_alert_pane(mut app.wins[wi].model, pane_id, now_ns)
-                if app.cfg.bell_visual {
-                    app.wins[wi].model.bell_flash = true
-                    app.wins[wi].bell_until_ns = now_ns.saturating_add(bt_BELL_FLASH_NS)
-                    app.wins[wi].model.dirty = true
-                }
-                if app.cfg.bell_haptic {
-                    let _ = app.wins[wi].sh.haptic(ui.HAPTIC_GENERIC)
-                }
-            }
             .OpenLink(target) => {
                 dm_open_link(target, !is_remote)
             }
-            .OscExt(ext) => {
-                if ag_is_report(ext) {
-                    if !app.wins[wi].model.panes[pi].blocked { ag_report_blocked(mut app, wi, pi, now_ns) }
-                } else if !apply_workspace_osc_ext(mut app.wins[wi].model, pane_id, pi, ext, mut sync_cursor) {
-                    let posts: bool = match ext {
-                        .Notification { .. } => true,
-                        .KittyNotification { notification, .. } => notification.payload_type != "close",
-                        _ => false,
-                    }
-                    if posts { bt_alert_pane(mut app.wins[wi].model, pane_id, now_ns) }
-                    dm_handle_osc_ext(ext, mut app.wins[wi].model.panes[pi].notif_buf)
-                }
-            }
-            .TitleChanged(raw_title) => {
-                let next_title: str = dm_sanitize_title(raw_title)
-                if next_title != app.wins[wi].model.panes[pi].title {
-                    // An agent that stops working has finished or needs an answer.
-                    let was: SbState = sb_title_state(app.wins[wi].model.panes[pi].title).0
-                    let state: SbState = sb_title_state(next_title).0
-                    if was == .Working && state == .Idle { bt_alert_pane(mut app.wins[wi].model, pane_id, now_ns) }
-                    ag_note_title(mut app.wins[wi].model.panes[pi], was, state, now_ns)
-                    app.wins[wi].model.panes[pi].title = move next_title
-                    app.wins[wi].model.dirty = true
-                    bt_sync_native_title(mut app.wins[wi])
-                }
-            }
-            .CwdChanged(raw_cwd) => {
-                if bt_decode_osc7_cwd(raw_cwd, is_windows, app.local_host) is .Some(dir) {
-                    if dir != app.wins[wi].model.panes[pi].cwd {
-                        app.wins[wi].model.panes[pi].cwd = dir.clone()
-                        app.wins[wi].model.panes[pi].repo_stale = true
-                        app.wins[wi].model.dirty = true
-                        bt_sync_native_title(mut app.wins[wi])
-                    }
-                }
-            }
-            .TmuxControl(_) => {}
+            _ => {}
         }
     }
     if sync_cursor {
@@ -7058,6 +7079,19 @@ priv fn bt_apply_mux_events(
     }
 }
 
+/// Ends the bell flash and the toast once their time is over.
+priv fn bt_expire_notes(mut win: BtWin, now_ns: u64) {
+    if win.model.bell_flash && now_ns >= win.bell_until_ns {
+        win.model.bell_flash = false
+        win.model.dirty = true
+    }
+    if win.model.toast.len() > 0u64 && win.toast_until_ns > 0u64 && now_ns >= win.toast_until_ns {
+        win.model.toast = ""
+        win.toast_until_ns = 0u64
+        win.model.dirty = true
+    }
+}
+
 priv fn bt_tick_windows(
     mut app: BtApp,
     mux: view BtMux,
@@ -7072,15 +7106,7 @@ priv fn bt_tick_windows(
         // Asked as each animation starts, so a change of the setting counts from the next one on.
         if sb_search_turns(app.wins[wi].model) { app.wins[wi].model.reduce_motion = bt_reduce_motion() }
         if sb_animate_search(mut app.wins[wi].model, now_ns) { app.wins[wi].model.dirty = true }
-        if app.wins[wi].model.bell_flash && now_ns >= app.wins[wi].bell_until_ns {
-            app.wins[wi].model.bell_flash = false
-            app.wins[wi].model.dirty = true
-        }
-        if app.wins[wi].model.toast.len() > 0u64 && app.wins[wi].toast_until_ns > 0u64 && now_ns >= app.wins[wi].toast_until_ns {
-            app.wins[wi].model.toast = ""
-            app.wins[wi].toast_until_ns = 0u64
-            app.wins[wi].model.dirty = true
-        }
+        bt_expire_notes(mut app.wins[wi], now_ns)
         let pi: u64 = 0u64
         while pi < app.wins[wi].model.panes.len() {
             let pid: PaneId = app.wins[wi].model.panes[pi].id
