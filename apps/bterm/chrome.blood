@@ -168,7 +168,7 @@ priv enum BtOverlay {
     Palette { query: str, selected: u64 },
     /// Conversation search, typed into the sidebar.
     Search { query: str, selected: u64 },
-    Settings { tab: BtSettingsTab, theme_filter: Option<bool> = .None },
+    Settings { tab: BtSettingsTab },
     Confirm { kind: BtConfirmKind, running_count: u64, title: str, native_alert: Option<ui.AlertId> = .None },
 }
 
@@ -192,7 +192,7 @@ priv enum BtMsg {
     StepPadY(i32),
     SetOpacity(f32),
     SetUnfocusedOpacity(f32),
-    SetThemeFilter(bool),
+    SetAppearance(BtAppearance),
     ToggleGlass,
     ToggleCursorBlink,
     StepScrollback(i32),
@@ -2737,32 +2737,47 @@ priv fn draw_theme_preview(
     }
 }
 
-priv fn draw_theme_list(
-    mut v: ui.View<BtMsg>,
-    pal: ChPalette,
-    wants_dark: bool,
-    current: Option<u64>,
-    width: ui.Sizing,
-    height: ui.Sizing,
-) {
-    v.col("theme_col", ui.Box { w: width, h: height, gap: 8.0 }) { mut v =>
-        let filter_opts: [SegOption; 2] = [
-            SegOption { label: "Dark", selected: wants_dark, msg: .SetThemeFilter(true) },
-            SegOption { label: "Light", selected: !wants_dark, msg: .SetThemeFilter(false) },
-        ]
-        draw_segments(mut v, "filter", pal, filter_opts, .Fill)
-        v.stack("themes", ui.Box { w: .Fill, h: .Fill, ..ch_group_box(mut v, pal) }) { mut v =>
-            v.scroll("list", ui.Box {
-                h: .Fill, pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 20.0 },
-            }) { mut v =>
-                for index in THEME_DISPLAY_ORDER {
-                    if BT_THEME_IS_DARK[index] != wants_dark { continue }
-                    let selection: RowSelection = if current == .Some(index) { .Selected } else { .Idle }
-                    draw_pick_row(mut v, pal, index, BT_THEME_NAMES[index], selection, .PickTheme(index),
-                        .Some(bt_theme_or_default(BT_THEME_NAMES[index], .Dark)))
-                }
+/// The themes of one mode in a card that scrolls.
+priv fn draw_theme_list(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, dark: bool, current: Option<u64>) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, ..ch_group_box(mut v, pal) }) { mut v =>
+        v.scroll("list", ui.Box {
+            h: .Fill, pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 20.0 },
+        }) { mut v =>
+            for index in THEME_DISPLAY_ORDER {
+                if BT_THEME_IS_DARK[index] != dark { continue }
+                let selection: RowSelection = if current == .Some(index) { .Selected } else { .Idle }
+                draw_pick_row(mut v, pal, index, BT_THEME_NAMES[index], selection, .PickTheme(index),
+                    .Some(bt_theme_or_default(BT_THEME_NAMES[index], .Dark)))
             }
-            draw_scroll_fade(mut v, card_fill(pal))
+        }
+        draw_scroll_fade(mut v, card_fill(pal))
+    }
+}
+
+/// The mode, and the themes to pick from: the shown mode's, or both when the system decides.
+priv fn draw_theme_column(m: BtWinModel, mut v: ui.View<BtMsg>, pal: ChPalette, width: ui.Sizing, height: ui.Sizing) {
+    let appearance = bt_appearance(m.cfg)
+    v.col("theme_col", ui.Box { w: width, h: height, gap: 8.0 }) { mut v =>
+        let modes: [SegOption; 3] = [
+            SegOption { label: "Light", selected: appearance == .Light, msg: .SetAppearance(.Light) },
+            SegOption { label: "Dark", selected: appearance == .Dark, msg: .SetAppearance(.Dark) },
+            SegOption { label: "System", selected: appearance == .System, msg: .SetAppearance(.System) },
+        ]
+        draw_segments(mut v, "mode", pal, modes, .Fill)
+        if appearance != .System {
+            draw_theme_list(mut v, "themes", pal, m.is_dark, current_theme_index(m))
+            return
+        }
+        for (key, icon, dark) in [("themes_light", "sun.max", false), ("themes_dark", "moon", true)] {
+            let picked = bt_theme_slot(m.cfg.theme, dark)
+            v.row(std.text.concat(key, "_head"), ui.Box {
+                h: .Fixed { pt: 18.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0),
+            }) { mut v =>
+                v.describe_label(if dark { "Theme when the system is dark" } else { "Theme when the system is light" })
+                ch_symbol(mut v, icon, 16.0, 12.0, ch_quiet(pal))
+                v.text("picked", BT_THEME_NAMES[picked], ch_text_style(mut v, ch_ink(pal), 12.0, ui.FACE_MEDIUM))
+            }
+            draw_theme_list(mut v, key, pal, dark, .Some(picked))
         }
     }
 }
@@ -2802,16 +2817,15 @@ priv fn bt_settings_appearance(
     mut v: ui.View<BtMsg>,
 ) {
     let current = current_theme_index(m)
-    let wants_dark = match m.overlay {
-        .Settings { theme_filter, .. } => theme_filter ?? m.is_dark,
-        _ => m.is_dark,
+    let column_id = v.scope_id().child("appearance").child("theme_col")
+    let hovered: Option<u64> = .None
+    for key in ["themes", "themes_light", "themes_dark"] {
+        if hovered is .None { hovered = hovered_theme_index(mut v, column_id.child(key).child("list")) }
     }
-    let list_id = v.scope_id().child("appearance").child("theme_col").child("themes").child("list")
-    let hovered = hovered_theme_index(mut v, list_id)
     if width < SETTINGS_COLUMNS_WIDTH_PT {
         v.col("appearance", ui.Box.col(16.0)) { mut v =>
             draw_theme_preview(m, current, hovered, 168.0, mut v)
-            draw_theme_list(mut v, pal, wants_dark, current, .Fill, .Fixed { pt: 232.0 })
+            draw_theme_column(m, mut v, pal, .Fill, .Fixed { pt: if bt_appearance(m.cfg) == .System { 420.0 } else { 266.0 } })
             draw_window_settings(m, pal, mut v)
         }
         return
@@ -2819,7 +2833,7 @@ priv fn bt_settings_appearance(
     // Window group: 16 pt heading + 6 pt gap + 4 x 40 pt rows + 3 x 0.5 pt dividers = 183.5 pt.
     let preview_h = std.f32.max(160.0, height - 199.5)
     v.row("appearance", ui.Box { h: .Fixed { pt: height }, gap: 16.0 }) { mut v =>
-        draw_theme_list(mut v, pal, wants_dark, current, .Fixed { pt: SETTINGS_LIST_WIDTH_PT }, .Fill)
+        draw_theme_column(m, mut v, pal, .Fixed { pt: SETTINGS_LIST_WIDTH_PT }, .Fill)
         v.col("detail", ui.Box.col(16.0)) { mut v =>
             draw_theme_preview(m, current, hovered, preview_h, mut v)
             draw_window_settings(m, pal, mut v)

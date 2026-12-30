@@ -54,6 +54,9 @@ pub extern service DesktopSys {
     fn set_dock_badge(has_label: u32, label: [u8]) -> i32 = "blood_ui_desktop_set_dock_badge"
 
     @target(os = "macos", os = "linux", os = "windows")
+    fn system_is_dark(mut out_dark: u32) -> i32 = "blood_ui_desktop_system_is_dark"
+
+    @target(os = "macos", os = "linux", os = "windows")
     fn open_url(url: [u8]) -> i32 = "blood_ui_desktop_open_url"
 
     @target(os = "macos", os = "linux", os = "windows")
@@ -262,6 +265,14 @@ pub layer Host.Live: Host needs { DesktopSys } {
         let text: view str = opt_to_str_view(label)
         let rc: i32 = DesktopSys.set_dock_badge(has_label, text)
         if rc != DESKTOP_OK { fail status_to_error(rc) }
+    }
+
+    fn system_is_dark() -> bool fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let dark: u32 = 0u32
+        let rc: i32 = DesktopSys.system_is_dark(mut dark)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+        dark != 0u32
     }
 
     fn open_url(url: str) fails { Error } {

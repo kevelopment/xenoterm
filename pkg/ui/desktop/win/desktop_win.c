@@ -549,6 +549,11 @@ static bool desktop_url_syntax_valid(const uint8_t *ptr, uint64_t len) {
     return desktop_url_authority_valid(ptr, auth_start, auth_end);
 }
 
+int32_t blood_ui_desktop_system_is_dark(uint32_t *out_dark) {
+    if (out_dark != NULL) *out_dark = 0;
+    return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+}
+
 int32_t blood_ui_desktop_open_url(const uint8_t *url, uint64_t url_len) {
     if (!desktop_url_syntax_valid(url, url_len)) {
         return BLOOD_DESKTOP_ERR_INVALID_URL;

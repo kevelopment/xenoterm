@@ -796,6 +796,26 @@ int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label
     }
 }
 
+/* ---- System appearance ---- */
+
+int32_t blood_ui_desktop_system_is_dark(uint32_t *out_dark) {
+    if (out_dark == NULL) return BLOOD_DESKTOP_ERR_INVALID_ARG;
+    *out_dark = 0u;
+    if (![NSThread isMainThread]) return BLOOD_DESKTOP_ERR_FAILED;
+    @autoreleasepool {
+        /* Windows set their own appearance, so only the application still follows the system. */
+        if (NSApp != nil) {
+            NSAppearanceName name = [NSApp.effectiveAppearance
+                bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+            *out_dark = [name isEqualToString:NSAppearanceNameDarkAqua] ? 1u : 0u;
+        } else {
+            NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
+            *out_dark = [style isEqualToString:@"Dark"] ? 1u : 0u;
+        }
+        return BLOOD_DESKTOP_OK;
+    }
+}
+
 /* ---- Open URL ---- */
 
 int32_t blood_ui_desktop_open_url(const uint8_t *url_ptr, uint64_t url_len) {

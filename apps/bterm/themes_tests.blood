@@ -171,3 +171,60 @@ test "bt_hex unpacks 24-bit RGB values" {
     assert bt_hex(0x1a2b3cu32) == btt_rgb(0x1Au8, 0x2Bu8, 0x3Cu8)
     assert bt_hex(0xffffffu32) == btt_rgb(255u8, 255u8, 255u8)
 }
+
+test "one theme is assigned per mode and the appearance decides which one shows" {
+    let nord = bt_theme_index("Nord") ?? 0
+    let latte = bt_theme_index("Catppuccin Latte") ?? 0
+    let cfg = cfg_default()
+    // A config from before the setting keeps its single theme whatever the system does.
+    cfg.theme = "Catppuccin Latte"
+    assert bt_appearance(cfg) == .Light
+    assert !bt_shows_dark(cfg, true)
+    assert bt_theme_slot(cfg.theme, false) == latte
+    assert bt_theme_slot(cfg.theme, true) == 0
+
+    cfg.theme = bt_theme_assign(cfg.theme, nord)
+    assert cfg.theme == "light:Catppuccin Latte,dark:Nord"
+    assert bt_theme_slot(cfg.theme, true) == nord
+    assert bt_theme_slot(cfg.theme, false) == latte
+    assert bt_appearance(cfg) == .System
+
+    for (appearance, on_light, on_dark) in [
+        (BtAppearance.Light, false, false), (.Dark, true, true), (.System, false, true),
+    ] {
+        cfg.appearance = appearance
+        assert bt_shows_dark(cfg, false) == on_light
+        assert bt_shows_dark(cfg, true) == on_dark
+    }
+    let (_, kind, is_dark) = bt_resolve_active_theme(cfg, .None, false)
+    assert !is_dark && kind is .Light
+    let (shown, _, _) = bt_resolve_active_theme(cfg, .None, true)
+    assert Option.Some(shown) == bt_theme_by_name("Nord")
+
+    let .Ok(loaded) = cfg_parse_toml(cfg_render_toml(cfg)) else { assert false; return }
+    assert loaded.config.appearance == .System && loaded.config.theme == cfg.theme
+    let .Ok(bad) = cfg_parse_toml("appearance = \"dusk\"\n") else { assert false; return }
+    assert bad.config.appearance == .FromTheme && bad.warnings.len() == 1
+}
+
+test "System follows the desktop and picking a theme for the hidden mode keeps the shown one" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ui.desktop.MemoryDesktopCtrl.set_system_dark(true)
+        bt_handle_msg(mut app, 1u64, .SetAppearance(.System), mux, 1u64)
+        bt_handle_msg(mut app, 1u64, .PickTheme(bt_theme_index("Nord") ?? 0), mux, 2u64)
+        bt_handle_msg(mut app, 1u64, .PickTheme(bt_theme_index("Catppuccin Latte") ?? 0), mux, 3u64)
+        assert Option.Some(app.wins[0].model.theme) == bt_theme_by_name("Nord")
+        assert app.wins[0].model.is_dark
+        ui.desktop.MemoryDesktopCtrl.set_system_dark(false)
+        bt_sync_system_theme(mut app, mux, 4u64)
+        assert Option.Some(app.wins[0].model.theme) == bt_theme_by_name("Catppuccin Latte")
+        assert !app.wins[0].model.is_dark
+        bt_handle_msg(mut app, 1u64, .SetAppearance(.Dark), mux, 5u64)
+        bt_sync_system_theme(mut app, mux, 6u64)
+        assert Option.Some(app.wins[0].model.theme) == bt_theme_by_name("Nord")
+    } }
+}

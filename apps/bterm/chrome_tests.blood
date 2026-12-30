@@ -1355,7 +1355,7 @@ test "settings header keeps navigation, close, and warning bounds disjoint in wi
     }
 }
 
-test "appearance theme filter follows active polarity and segmented/slider controls emit direct messages" {
+test "the theme list follows the appearance and segmented/slider controls emit direct messages" {
     let card_id = ui.key("bt_root").child("bt_set_overlay").child("anchor").child("shadow").child("card")
     let body_id = card_id.child("pane_wrap").child("pane").child("body")
     let app_id = body_id.child(ch_settings_tab_label(.Appearance)).child("appearance")
@@ -1372,21 +1372,22 @@ test "appearance theme filter follows active polarity and segmented/slider contr
     assert scene.rect_of(list_id.index(1)) is .Some(_)
     assert scene.rect_of(list_id.index(0)) is .None
 
-    // Clicking the Dark segment emits SetThemeFilter(true).
-    let .Some(dark_btn) = scene.rect_of(app_id.child("theme_col").child("filter").index(0).child("btn")) else { assert false; return }
+    // One control picks the mode. There is no second Light and Dark next to it.
+    let .Some(dark_btn) = scene.rect_of(app_id.child("theme_col").child("mode").index(1).child("btn")) else { assert false; return }
     click_center(mut scene, mut m, dark_btn)
-    assert m.pending_msgs.len() == 1 && m.pending_msgs[0] == .SetThemeFilter(true)
+    assert m.pending_msgs.len() == 1 && m.pending_msgs[0] == .SetAppearance(.Dark)
     m.pending_msgs.clear()
 
-    // Explicit overlay theme_filter overrides is_dark when rendering Appearance.
-    m.is_dark = true
-    m.overlay = .Settings { tab: .Appearance, theme_filter: .Some(false) }
+    // System shows a list for each mode at the same time.
+    m.cfg.appearance = .System
     scene.invalidate()
     let _ = scene.step_with(m, mut shell, text, bt_draw_window)
-    assert scene.rect_of(list_id.index(1)) is .Some(_)
-    assert scene.rect_of(list_id.index(0)) is .None
-    m.is_dark = false
-    m.overlay = .Settings { tab: .Appearance }
+    let col_id = app_id.child("theme_col")
+    let .Some(day) = scene.rect_of(col_id.child("themes_light").child("list").index(1)) else { assert false; return }
+    let .Some(night) = scene.rect_of(col_id.child("themes_dark").child("list").index(0)) else { assert false; return }
+    assert day.bottom() < night.y
+    assert scene.rect_of(list_id) is .None
+    m.cfg.appearance = .FromTheme
     scene.invalidate()
     let _ = scene.step_with(m, mut shell, text, bt_draw_window)
 
@@ -1600,8 +1601,7 @@ test "Windows presets and effective option_as_alt match host platform" {
     assert bt_window_surface_mode(false, false, true, 40.0) is .Standard { unified_toolbar: true, .. }
 }
 
-test "Settings sanitizes preset labels and scopes theme_filter to the open overlay" {
-    provide { tls.Disabled } {
+test "Settings sanitizes preset labels" {
     assert ch_preset_label(.Font, "", .MacOs) == "System Mono"
     assert ch_preset_label(.Font, "\u{202e}\x00\u{009b}\u{2066}", .MacOs) == "System Mono"
     assert ch_preset_label(.Font, "Jet\x00\u{202e}\u{0085}Mono\n", .MacOs) == "Jet  Mono"
@@ -1623,32 +1623,4 @@ test "Settings sanitizes preset labels and scopes theme_filter to the open overl
     m.cfg.quick_terminal_hotkey = "\u{202e}\x07"
     let (_, text_empty) = cht_render_a11y(m)
     assert !text_empty.contains("Custom:")
-
-    provide { MultiPaneLayers } {
-        let mux: BtMux = BtMux.None
-        defer bt_mux_release(move mux)
-        let .Some(app) = dmtm_bt_app() else { assert false; return }
-        defer bt_consume_app(move app)
-        bt_open_settings(mut app.wins[0])
-        assert app.wins[0].model.overlay is .Settings { tab: .Appearance, theme_filter: .None }
-        app.wins[0].model.pending_msgs.push(.SetThemeFilter(false))
-        bt_drain_win_msgs(mut app, 1u64, mux, 1u64)
-        assert app.wins[0].model.overlay is .Settings { tab: .Appearance, theme_filter: .Some(false) }
-        // Switching Settings tabs keeps the active filter.
-        app.wins[0].model.pending_msgs.push(.SettingsTab(.Typography))
-        bt_drain_win_msgs(mut app, 1u64, mux, 2u64)
-        assert app.wins[0].model.overlay is .Settings { tab: .Typography, theme_filter: .Some(false) }
-        // Polarity change clears the filter so the list follows the new theme polarity.
-        let _ = bt_apply_config_to_win(mut app.wins[0], app.cfg, ui.terminal.Theme.light(), .Light, false, true, false, 3u64)
-        assert app.wins[0].model.overlay is .Settings { tab: .Typography, theme_filter: .None }
-        // Closing and reopening Settings discards the filter.
-        app.wins[0].model.pending_msgs.push(.SetThemeFilter(true))
-        bt_drain_win_msgs(mut app, 1u64, mux, 4u64)
-        assert app.wins[0].model.overlay is .Settings { tab: .Typography, theme_filter: .Some(true) }
-        bt_open_settings(mut app.wins[0])
-        assert app.wins[0].model.overlay is .None
-        bt_open_settings(mut app.wins[0])
-        assert app.wins[0].model.overlay is .Settings { tab: .Appearance, theme_filter: .None }
-    }
-    }
 }

@@ -438,3 +438,43 @@ priv fn bt_theme_or_default(name: str, kind: ui.terminal.ThemeKind) -> ui.termin
         .None => ui.terminal.Theme.for_kind(kind),
     }
 }
+
+/// Built-in theme that `spec` assigns to dark or light mode. A single name fills the mode it belongs
+/// to and leaves the other at Blood Dark or Blood Light.
+priv fn bt_theme_slot(spec: str, dark: bool) -> u64 {
+    let fallback: u64 = if dark { 0 } else { 1 }
+    if bt_theme_index(spec) is .Some(index) {
+        return if BT_THEME_IS_DARK[index] == dark { index } else { fallback }
+    }
+    let kind: ui.terminal.ThemeKind = if dark { .Dark } else { .Light }
+    let theme = bt_resolve_theme(spec, kind)
+    for index in 0..BT_THEME_NAMES.len() {
+        if bt_theme_or_default(BT_THEME_NAMES[index], kind) == theme { return index }
+    }
+    fallback
+}
+
+/// `spec` with theme `index` assigned to the mode it belongs to and the other mode kept.
+priv fn bt_theme_assign(spec: str, index: u64) -> str {
+    let dark = BT_THEME_IS_DARK[index]
+    let other = bt_theme_slot(spec, !dark)
+    let (light_index, dark_index) = if dark { (other, index) } else { (index, other) }
+    "light:${BT_THEME_NAMES[light_index]},dark:${BT_THEME_NAMES[dark_index]}"
+}
+
+/// The mode the settings control shows for `cfg`.
+priv fn bt_appearance(cfg: BtConfig) -> BtAppearance {
+    if cfg.appearance != .FromTheme { return cfg.appearance }
+    match bt_theme_is_dark(cfg.theme) {
+        .Some(dark) => if dark { .Dark } else { .Light },
+        .None => if cfg.theme.contains(":") { .System } else { .Dark },
+    }
+}
+
+priv fn bt_shows_dark(cfg: BtConfig, system_dark: bool) -> bool {
+    match bt_appearance(cfg) {
+        .Light => false,
+        .Dark | .FromTheme => true,
+        .System => system_dark,
+    }
+}

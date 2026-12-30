@@ -1,6 +1,6 @@
 # ui.desktop
 
-Optional desktop integration sibling package (`namespace ui.desktop`; `caps: []`) providing native file dialogs, dock badge updates, scheme-validated external URL opening, file-manager reveal, bundle-guarded user notifications (with dismissal), clipboard file-URL/PNG access, and the pure-Blood `CredentialHost` credential-storage service. Kept separate from `pkg/ui` so web, mobile, headless, and overlay callers do not pull in desktop frameworks.
+Optional desktop integration sibling package (`namespace ui.desktop`; `caps: []`) providing native file dialogs, dock badge updates, the system light/dark setting, scheme-validated external URL opening, file-manager reveal, bundle-guarded user notifications (with dismissal), clipboard file-URL/PNG access, and the pure-Blood `CredentialHost` credential-storage service. Kept separate from `pkg/ui` so web, mobile, headless, and overlay callers do not pull in desktop frameworks.
 
 ## Key files
 
@@ -13,7 +13,7 @@ Optional desktop integration sibling package (`namespace ui.desktop`; `caps: []`
 - `darwin/` — Darwin Keychain shim (`keychain_darwin.h`, `keychain_darwin.m`; linked on macOS with `Foundation` and `Security`)
 - `desktop_abi.h`, `desktop_stub.c` — C ABI header and `Unsupported` stub linked on Linux
 - `mac/` — macOS implementation (`desktop_mac.m`) and native test files (`desktop_mac_test_hooks.h`, `desktop_mac_tests.m`)
-- `win/` — Windows C23 Win32/COM implementation (`desktop_win.c`; dock badges and notifications return `Unsupported`)
+- `win/` — Windows C23 Win32/COM implementation (`desktop_win.c`; dock badges, the system appearance and notifications return `Unsupported`)
 - `desktop_tests.blood`, `cred_tests.blood`, `cred_darwin_tests.blood` — unit tests
 
 ## Check & test

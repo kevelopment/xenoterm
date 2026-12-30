@@ -19,6 +19,16 @@ priv enum BtClipboardPolicy {
     Ask,
 }
 
+/// Which of the two assigned themes is shown. `FromTheme` is a config without the setting: a single
+/// theme always shows, and a `light:`/`dark:` pair follows the system.
+@derive(Copy, Eq, Show)
+priv enum BtAppearance {
+    FromTheme,
+    Light,
+    Dark,
+    System,
+}
+
 @derive(Eq, Show)
 priv struct BtKeybind {
     priv chord: str,
@@ -28,6 +38,7 @@ priv struct BtKeybind {
 @derive(Eq, Show)
 priv struct BtConfig {
     priv theme: str = "Blood Dark",
+    priv appearance: BtAppearance = .FromTheme,
     priv font_family: str = "",
     priv font_size: f32 = 13.0,
     priv line_height: f32 = 1.0,
@@ -124,6 +135,27 @@ priv fn cfg_parse_option_as_alt(raw: str) -> Option<vt.OptionAsAlt> {
     }
 }
 
+priv fn cfg_parse_appearance(raw: str) -> Option<BtAppearance> {
+    if raw.eq_ignore_ascii_case("light") {
+        .Some(.Light)
+    } else if raw.eq_ignore_ascii_case("dark") {
+        .Some(.Dark)
+    } else if raw.eq_ignore_ascii_case("system") {
+        .Some(.System)
+    } else {
+        .None
+    }
+}
+
+priv fn cfg_appearance_str(appearance: BtAppearance) -> str {
+    match appearance {
+        .FromTheme => "",
+        .Light => "light",
+        .Dark => "dark",
+        .System => "system",
+    }
+}
+
 priv fn cfg_parse_clipboard_policy(raw: str) -> Option<BtClipboardPolicy> {
     if raw.eq_ignore_ascii_case("allow") {
         .Some(.Allow)
@@ -169,6 +201,13 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "theme" => match val {
             .Str(v) => cfg.theme = v.clone(),
             _ => warnings.push("invalid value for theme: expected string"),
+        },
+        "appearance" => match val {
+            .Str(s) => match cfg_parse_appearance(s) {
+                .Some(appearance) => cfg.appearance = appearance,
+                .None => warnings.push("invalid value for appearance: expected light, dark, or system"),
+            },
+            _ => warnings.push("invalid value for appearance: expected string"),
         },
         "font_family" => match val {
             .Str(v) => cfg.font_family = v.clone(),
@@ -571,7 +610,10 @@ priv fn cfg_apply_ghostty_entry(
         return
     }
     match key {
-        "theme" => cfg.theme = val,
+        "theme" => {
+            cfg.theme = val
+            cfg.appearance = .FromTheme
+        },
         "font-family" => if cfg.font_family.len() == 0u64 {
             cfg.font_family = val
         },
@@ -863,6 +905,7 @@ priv fn cfg_push_keys_table(mut out: std.bytes.Bytes, keys: [BtKeybind]) {
 priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults: BtConfig) -> str {
     let BtConfig {
         theme,
+        appearance,
         font_family,
         font_size,
         line_height,
@@ -890,6 +933,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     } = cfg
     let BtConfig {
         theme: d_theme,
+        appearance: d_appearance,
         font_family: d_font_family,
         font_size: d_font_size,
         line_height: d_line_height,
@@ -918,6 +962,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if include_defaults { 512u64 } else { 128u64 })
     if include_defaults || theme != d_theme {
         cfg_push_kv_str(mut out, "theme", theme)
+    }
+    if appearance != .FromTheme && (include_defaults || appearance != d_appearance) {
+        cfg_push_kv_str(mut out, "appearance", cfg_appearance_str(appearance))
     }
     if include_defaults || font_family != d_font_family {
         cfg_push_kv_str(mut out, "font_family", font_family)

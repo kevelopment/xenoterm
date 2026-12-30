@@ -325,6 +325,9 @@ test "Host.Memory round-trips dialogs, badges, URLs, notifications, and injected
         assert saves.len() == 4u64
         assert saves[1u64] == req_save
 
+        assert !ui.desktop.system_is_dark()?
+        ui.desktop.MemoryDesktopCtrl.set_system_dark(true)
+        assert ui.desktop.system_is_dark()?
         // Dock badge set, empty-clears, explicit clear.
         assert ui.desktop.MemoryDesktopCtrl.current_badge() is .None
         ui.desktop.set_dock_badge(.Some("4"))?

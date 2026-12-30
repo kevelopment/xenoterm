@@ -167,6 +167,7 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
     }
     BtConfig {
         theme: cfg.theme.clone(),
+        appearance: cfg.appearance,
         font_family: cfg.font_family.clone(),
         font_size: cfg.font_size,
         line_height: cfg.line_height,

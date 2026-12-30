@@ -2066,6 +2066,7 @@ priv struct BtApp {
     initial_cmd_exit_code: Option<u8> = .None,
     initial_cwd: str,
     theme_override: Option<ui.terminal.ThemeKind>,
+    system_dark: bool = true,
     platform: ui.terminal.HostPlatform,
     home: str,
     local_host: str,
@@ -2132,26 +2133,30 @@ priv fn bt_srgb_is_dark(c: vt.Rgb) -> bool {
 priv fn bt_resolve_active_theme(
     cfg: BtConfig,
     theme_override: Option<ui.terminal.ThemeKind>,
+    system_dark: bool,
 ) -> (ui.terminal.Theme, ui.terminal.ThemeKind, bool) {
-    match theme_override {
-        .Some(kind) => {
-            let is_dark: bool = kind is ui.terminal.ThemeKind.Dark
-            (ui.terminal.Theme.for_kind(kind), kind, is_dark)
-        }
-        .None => {
-            let resolved: ui.terminal.Theme = bt_resolve_theme(cfg.theme, ui.terminal.ThemeKind.Dark)
-            let is_dark: bool = match bt_theme_is_dark(cfg.theme) {
-                .Some(d) => d,
-                .None => bt_srgb_is_dark(resolved.bg),
-            }
-            let kind: ui.terminal.ThemeKind = if is_dark {
-                ui.terminal.ThemeKind.Dark
-            } else {
-                ui.terminal.ThemeKind.Light
-            }
-            (move resolved, kind, is_dark)
-        }
-    }
+    if theme_override is .Some(kind) { return (ui.terminal.Theme.for_kind(kind), kind, kind is .Dark) }
+    let index = bt_theme_slot(cfg.theme, bt_shows_dark(cfg, system_dark))
+    // A hand-written pair can put a dark theme on the light side, so the theme itself decides.
+    let is_dark = BT_THEME_IS_DARK[index]
+    let kind: ui.terminal.ThemeKind = if is_dark { .Dark } else { .Light }
+    (bt_theme_or_default(BT_THEME_NAMES[index], kind), kind, is_dark)
+}
+
+/// Reads the system's light or dark setting. Platforms that cannot tell count as dark.
+priv fn bt_system_is_dark() -> bool needs { ui.desktop.Host } {
+    try { ui.desktop.system_is_dark()? } catch { _ => true }
+}
+
+/// Switches the theme after the system changed between light and dark.
+priv fn bt_sync_system_theme(mut app: BtApp, mux: view BtMux, now_ns: u64)
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log }
+{
+    if bt_appearance(app.cfg) != .System { return }
+    let dark = bt_system_is_dark()
+    if dark == app.system_dark { return }
+    app.system_dark = dark
+    bt_apply_config_all(mut app, mux, now_ns, false)
 }
 
 priv fn bt_ui_theme_for(is_dark: bool) -> ui.tokens.Theme {
@@ -2997,11 +3002,6 @@ priv fn bt_apply_config_to_win(
     win.model.cfg = cfg_clone(cfg)
     win.model.sidebar_w = bt_requested_sidebar_w(cfg, win.model.is_quick)
     win.model.theme = bt_clone_theme(theme)
-    if win.model.is_dark != is_dark {
-        if win.model.overlay is .Settings { tab, .. } {
-            win.model.overlay = .Settings { tab, theme_filter: .None }
-        }
-    }
     win.model.is_dark = is_dark
     if !win.chrome_theme_synced || win.last_chrome_dark != is_dark {
         win.chrome_theme_synced = true
@@ -3041,7 +3041,7 @@ priv fn bt_apply_config_all(
     now_ns: u64,
     force_remeasure: bool,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
-    let (theme, theme_kind, is_dark) = bt_resolve_active_theme(app.cfg, app.theme_override)
+    let (theme, theme_kind, is_dark) = bt_resolve_active_theme(app.cfg, app.theme_override, app.system_dark)
     let i: u64 = 0u64
     while i < app.wins.len() {
         let wid: u64 = app.wins[i].model.win_id
@@ -3333,7 +3333,7 @@ priv fn bt_spawn_pane(
     now_ns: u64,
 ) -> Result<(), str> needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .Err("failed to open window") }
-    let (theme, theme_kind, _) = bt_resolve_active_theme(app.cfg, app.theme_override)
+    let (theme, theme_kind, _) = bt_resolve_active_theme(app.cfg, app.theme_override, app.system_dark)
     let state: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(
         size.rows,
         size.cols,
@@ -3482,7 +3482,7 @@ priv fn bt_open_window_result(
     allow_cwd_fallback: bool,
     now_ns: u64,
 ) -> Result<u64, str> needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    let (theme, _, is_dark) = bt_resolve_active_theme(app.cfg, app.theme_override)
+    let (theme, _, is_dark) = bt_resolve_active_theme(app.cfg, app.theme_override, app.system_dark)
     let top_inset: f32 = if is_quick { 0.0 } else { dm_top_inset_pt(app.platform, app.is_headless) }
     let caption_right_inset: f32 = if !is_quick && !app.is_headless && (std.os.target() is .Windows) {
         BT_WIN_CAPTION_W_PT
@@ -4289,6 +4289,15 @@ priv fn bt_persist_field(
     bt_sync_config_meta(mut app)
 }
 
+priv fn bt_set_appearance(mut app: BtApp, win_id: u64, appearance: BtAppearance, now_ns: u64)
+    needs { std.sys.Fs, std.sys.Process, std.Log }
+{
+    app.theme_override = .None
+    if app.cfg.appearance == appearance { return }
+    app.cfg.appearance = appearance
+    bt_persist_field(mut app, win_id, "appearance", cfg_appearance_str(appearance), true, now_ns)
+}
+
 priv fn bt_step_scrollback(cur: u64, dir: i32) -> u64 {
     let n: u64 = bt_SCROLLBACK_PRESETS.len()
     if dir > 0i32 {
@@ -5081,22 +5090,28 @@ priv fn bt_handle_msg(
         .SettingsTab(tab) => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
-                let theme_filter: Option<bool> = match app.wins[wi].model.overlay {
-                    .Settings { theme_filter, .. } => theme_filter,
-                    _ => .None,
-                }
-                app.wins[wi].model.overlay = BtOverlay.Settings { tab, theme_filter }
+                app.wins[wi].model.overlay = BtOverlay.Settings { tab }
                 app.wins[wi].model.dirty = true
             }
         }
         .PickTheme(idx) => {
             if idx < BT_THEME_NAMES.len() {
-                let name: str = BT_THEME_NAMES[idx].clone()
-                app.theme_override = .None
-                app.cfg.theme = name.clone()
-                bt_persist_field(mut app, win_id, "theme", name, true, now_ns)
+                let spec = bt_theme_assign(app.cfg.theme, idx)
+                bt_set_appearance(mut app, win_id, bt_appearance(app.cfg), now_ns)
+                app.cfg.theme = spec.clone()
+                bt_persist_field(mut app, win_id, "theme", spec, true, now_ns)
                 bt_apply_config_all(mut app, mux, now_ns, false)
+                let dark = BT_THEME_IS_DARK[idx]
+                if dark != bt_shows_dark(app.cfg, app.system_dark) {
+                    let mode: str = if dark { "dark" } else { "light" }
+                    bt_set_toast(mut app, win_id, "${BT_THEME_NAMES[idx]} is now the ${mode} mode theme", now_ns)
+                }
             }
+        }
+        .SetAppearance(appearance) => {
+            bt_set_appearance(mut app, win_id, appearance, now_ns)
+            app.system_dark = bt_system_is_dark()
+            bt_apply_config_all(mut app, mux, now_ns, false)
         }
         .StepFontSize(dir) => {
             bt_set_font_size(mut app, win_id, app.cfg.font_size + dir.to_f32(), mux, now_ns)
@@ -5147,14 +5162,6 @@ priv fn bt_handle_msg(
                 app.cfg.unfocused_split_opacity = next
                 bt_persist_field(mut app, win_id, "unfocused_split_opacity", bt_fmt_f32_toml(next), false, now_ns)
                 bt_apply_config_all(mut app, mux, now_ns, false)
-            }
-        }
-        .SetThemeFilter(dark) => {
-            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if app.wins[wi].model.overlay is .Settings { tab, .. } {
-                    app.wins[wi].model.overlay = .Settings { tab, theme_filter: .Some(dark) }
-                    app.wins[wi].model.dirty = true
-                }
             }
         }
         .ToggleGlass => {
@@ -6937,6 +6944,7 @@ priv fn bt_run_app_inner(
         if !app.cfg_store.path.is_empty() && dm_elapsed_ns(app.last_cfg_poll_ns, post_ns) >= bt_CONFIG_POLL_NS {
             app.last_cfg_poll_ns = post_ns
             bt_sync_search(mut app, post_ns)
+            bt_sync_system_theme(mut app, mux, post_ns)
             let target_id: u64 = if app.focused_win_id != 0u64 { app.focused_win_id } else { app.wins[0u64].model.win_id }
             bt_reload_config(mut app, target_id, mux, post_ns, false)
             if app.quitting || app.wins.len() == 0u64 {
@@ -7034,6 +7042,7 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
         initial_cmd,
         initial_cwd,
         theme_override,
+        system_dark: deterministic_shot || bt_system_is_dark(),
         platform,
         home,
         local_host: bt_local_hostname(),
