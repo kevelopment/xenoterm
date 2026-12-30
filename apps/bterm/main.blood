@@ -75,6 +75,8 @@ priv extern service BtWinHostSys {
     @target(os: "macos")
     fn capture_keys(host: u64, on: u64) -> u64 = "blood_mac_capture_keys"
     @target(os: "macos")
+    fn hold_window(host: u64, on: u64) -> u64 = "blood_mac_hold_window"
+    @target(os: "macos")
     fn key_label(key_code: u64) -> u64 = "blood_mac_key_label"
     @target(os: "macos")
     fn system_hotkey(key_code: u64, mods: u64) -> u64 = "blood_mac_system_hotkey"
@@ -2087,6 +2089,8 @@ priv struct BtWin {
     priv last_tb_rects: Vec<f32> = [],
     /// The host hands every key over, for recording a shortcut.
     priv keys_captured: bool = false,
+    /// The host does not move the window from its title bar, because the pointer is on a tab there.
+    priv window_held: bool = false,
 }
 
 priv struct BtApp {
@@ -2895,6 +2899,7 @@ priv fn bt_reset_win_capture(mut win: BtWin) needs { ui.WindowHost } {
     win.dragging = false
     win.sidebar_drag = false
     win.drag_split = .None
+    td_cancel(mut win.model)
     win.bar_press_active = false
     win.chrome_buttons_down = 0u8
     win.pane_buttons_down = 0u8
@@ -6379,6 +6384,11 @@ priv fn bt_handle_host_event(
     }
     if ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_MODS { app.hk_quiet = false }
     if bt_is_held_key(mut app.wins[wi], ev) { return false }
+    if td_live(app.wins[wi].model) && ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE {
+        td_cancel(mut app.wins[wi].model)
+        bt_hold_keys(mut app, [ev.a])
+        return true
+    }
     if hk_handle_event(mut app, win_id, ev, mux, now_ns) { return true }
     if !(app.wins[wi].model.overlay is BtOverlay.None) {
         let before = bt_overlay_kind(app.wins[wi].model.overlay)
@@ -6454,6 +6464,8 @@ priv fn bt_handle_host_event(
         let is_left: bool = bt_is_left_button(ev.mods)
         let btn_bit: u8 = bt_button_bit(ev.mods)
         let inv_bit: u8 = 255u8 ^ btn_bit
+        // A drag still open here missed its release.
+        if is_left { td_cancel(mut app.wins[wi].model) }
         let pane_other_held: bool = (app.wins[wi].pane_buttons_down & inv_bit) != 0u8
         if pane_other_held || (app.wins[wi].bar_press_active && !is_left) {
             if (app.wins[wi].pane_buttons_down & btn_bit) == 0u8 {
@@ -6479,6 +6491,7 @@ priv fn bt_handle_host_event(
             app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down & inv_bit
             app.wins[wi].bar_press_active = true
             app.wins[wi].last_ptr_in_bar = true
+            td_press(mut app.wins[wi], px, py)
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
             app.wins[wi].model.dirty = true
             bt_drain_win_msgs(mut app, win_id, mux, now_ns)
@@ -6539,6 +6552,7 @@ priv fn bt_handle_host_event(
         app.wins[wi].has_ptr = true
         app.wins[wi].pointer_x = px
         app.wins[wi].pointer_y = py
+        if td_move(mut app.wins[wi], px, py, now_ns) { return true }
         if app.wins[wi].pane_buttons_down != 0u8 {
             let capture_stale: bool = false
             if app.wins[wi].pane_capture_id is .Some(cap_id) {
@@ -6592,6 +6606,7 @@ priv fn bt_handle_host_event(
         app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down & inv_bit
         if is_left && app.wins[wi].bar_press_active {
             app.wins[wi].bar_press_active = false
+            if td_release(mut app.wins[wi], px, py) { return true }
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
             app.wins[wi].model.dirty = true
             bt_drain_win_msgs(mut app, win_id, mux, now_ns)
@@ -6676,6 +6691,8 @@ priv fn bt_desired_cursor(win: BtWin) -> ui.PointerCursor {
     let want_cursor: ui.PointerCursor = .Default
     if win.dragging {
         want_cursor = if win.drag_dir == .Horizontal { .ResizeEW } else { .ResizeNS }
+    } else if td_live(win.model) {
+        return want_cursor
     } else if win.model.overlay is BtOverlay.None {
         if win.pane_buttons_down == 0u8 && win.has_ptr && sb_on_grip(win.model, win.pointer_x, win.pointer_y) {
             want_cursor = .ResizeEW
@@ -7106,6 +7123,7 @@ priv fn bt_tick_windows(
         // Asked as each animation starts, so a change of the setting counts from the next one on.
         if sb_search_turns(app.wins[wi].model) { app.wins[wi].model.reduce_motion = bt_reduce_motion() }
         if sb_animate_search(mut app.wins[wi].model, now_ns) { app.wins[wi].model.dirty = true }
+        td_tick(mut app.wins[wi].model, now_ns)
         bt_expire_notes(mut app.wins[wi], now_ns)
         let pi: u64 = 0u64
         while pi < app.wins[wi].model.panes.len() {
@@ -7132,6 +7150,7 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
     if w.model.search_open != w.model.search_track.target() {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.last_present_ns.saturating_add(dm_MIN_FRAME_NS)))
     }
+    wait = dm_clamp_deadline_ms(wait, now_ns, td_deadline_ns(w))
     if w.model.toast.len() > 0u64 && w.toast_until_ns > 0u64 {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.toast_until_ns))
     }
@@ -7378,6 +7397,7 @@ priv fn bt_run_app_inner(
                         app.wins[wi].input_dirty = true
                     }
                     bt_sync_cursor_and_ime(mut app.wins[wi], false)
+                    td_hold_window(mut app.wins[wi])
                 }
             }
         }

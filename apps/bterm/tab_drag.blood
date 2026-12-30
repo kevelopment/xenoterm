@@ -1,0 +1,247 @@
+/// Dragging a tab to another place in the sidebar or the top bar (`namespace bterm`).
+/// The order of the tabs changes only on release, so a cancelled drag has nothing to undo. Until then the
+/// tab is drawn at the pointer and the others leave a gap where it would land.
+namespace bterm
+
+/// How far a pressed tab has to move along the list before it is a drag and not a click.
+priv const TD_START_PT: f32 = 5.0
+/// A pointer this close to the end of a longer list, or past it, scrolls the list.
+priv const TD_EDGE_PT: f32 = 10.0
+/// Time between two scrolled tabs.
+priv const TD_SCROLL_NS: u64 = 120000000
+
+/// A pressed tab, by raw id because tabs can open and close meanwhile. Positions run along the list.
+@derive(Copy)
+priv struct TdDrag {
+    priv tab: u64,
+    priv side: bool,
+    /// Moved far enough to be a drag.
+    priv live: bool = false,
+    priv pressed: f32,
+    /// From the start of the tab to the pointer.
+    priv grab: f32,
+    priv at: f32,
+    /// Tab the top bar keeps in view, which starts as the active one.
+    priv focus: u64,
+    /// Place the others leave free, on its way to the one where the tab would land.
+    priv gap: f32 = 0.0,
+    priv track: ui.motion.Track = ui.motion.Track.rest(0.0),
+    /// When the list scrolls next, 0 while the pointer is away from its ends.
+    priv scroll_ns: u64 = 0,
+}
+
+/// The tabs in view: where the first one starts in the window, and the distance to the next.
+@derive(Copy)
+priv struct TdLane { priv start: u64, priv end: u64, priv origin: f32, priv pitch: f32, priv size: f32 }
+
+priv fn td_lane(m: BtWinModel) -> TdLane {
+    let count = m.ws.tabs.len()
+    if bt_sidebar_w(m) > 0.0 {
+        let start = if m.sb_top < count { m.sb_top } else { 0 }
+        let end = if start + sb_fit(m) < count { start + sb_fit(m) } else { count }
+        return TdLane { start, end, origin: sb_list_top(m), pitch: SB_ROW_PT, size: SB_ROW_PT - SB_ROW_GAP_PT }
+    }
+    let bar = bar_metrics(m)
+    let strip = tab_strip_place(m, bar)
+    let chevron: f32 = if strip.window.start > 0 { TAB_OVERFLOW_BUTTON_PT + TAB_SEPARATOR_GAP_PT } else { 0.0 }
+    TdLane {
+        start: strip.window.start, end: strip.window.end, origin: bar.left_padding + strip.lead + TAB_TRACK_PAD_PT + chevron,
+        pitch: strip.window.tab_width + TAB_SLOT_GAP_PT, size: strip.window.tab_width,
+    }
+}
+
+/// Index of the dragged tab, or none when nothing is dragged or the drag lost its tab or its list.
+priv fn td_from(m: BtWinModel) -> Option<u64> {
+    let .Some(d) = m.tab_drag else { return .None }
+    if !d.live || !(m.overlay is .None) || m.ws.tabs.len() < 2 || !width_known(m) || d.side != (bt_sidebar_w(m) > 0.0) { return .None }
+    bt_find_tab_by_raw(m.ws.tabs.view_of(), d.tab)
+}
+
+/// Where the dragged tab is drawn, which never leaves the tabs in view.
+priv fn td_pos(d: TdDrag, lane: TdLane) -> f32 {
+    let last = lane.origin + (lane.end - lane.start - 1).to_f32() * lane.pitch
+    ch_clamp_f32(d.at - d.grab, lane.origin, last)
+}
+
+/// Index the dragged tab gets when it is released now.
+priv fn td_to(d: TdDrag, lane: TdLane) -> u64 {
+    lane.start + ((td_pos(d, lane) - lane.origin) / lane.pitch + 0.5).to_u64()
+}
+
+/// The other tabs in view, each with its place counted from the first one.
+priv fn td_places(m: BtWinModel, from: u64) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    let .Some(d) = m.tab_drag else { return move out }
+    let lane = td_lane(m)
+    for i in 0..m.ws.tabs.len() {
+        if i == from { continue }
+        let rank: f32 = (if i < from { i } else { i - 1 }).to_f32()
+        let at = rank + ch_clamp_f32(rank + 1.0 - d.gap, 0.0, 1.0) - lane.start.to_f32()
+        if at > -0.01 && at < (lane.end - lane.start).to_f32() - 0.99 { out.push((i, at)) }
+    }
+    move out
+}
+
+/// Notes a press on tab `i`, which becomes a drag when the pointer moves.
+priv fn td_press(mut win: BtWin, x: f32, y: f32) {
+    if win.model.ws.tabs.len() < 2 || !width_known(win.model) { return }
+    let .Some(i) = cm_tab_at(win, x, y) else { return }
+    let side = bt_sidebar_w(win.model) > 0.0
+    let root = ui.key("bt_root")
+    let row = if side {
+        root.child("bt_sidebar").child("body").child("rows").index(i)
+    } else {
+        root.child("bt_main").child("bt_bar_wrap").child("bt_bar").child("bt_tabs").index(i).child("tab_row")
+    }
+    for key in ["tab_close", "tab_sleep"] {
+        if win.scene.rect_of(row.child(key)) is .Some(r) && x >= r.x && x < r.right() && y >= r.y && y < r.bottom() { return }
+    }
+    let lane = td_lane(win.model)
+    if i < lane.start || i >= lane.end { return }
+    let at = if side { y } else { x }
+    let m = win.model
+    win.model.tab_drag = .Some(TdDrag {
+        tab: ly_tab_raw(m.ws.tabs[i].id), side, pressed: at, at,
+        grab: at - lane.origin - (i - lane.start).to_f32() * lane.pitch, focus: m.ws.active,
+    })
+}
+
+priv fn td_cancel(mut m: BtWinModel) {
+    if m.tab_drag is .Some(d) && d.live { m.dirty = true }
+    m.tab_drag = .None
+}
+
+/// Follows the pointer. Returns whether a tab is dragged, so nothing else gets the movement.
+priv fn td_move(mut win: BtWin, x: f32, y: f32, now_ns: u64) -> bool needs { ui.desktop.Host } {
+    let .Some(d) = win.model.tab_drag else { return false }
+    d.at = if d.side { y } else { x }
+    if !d.live {
+        if (d.at - d.pressed).abs() < TD_START_PT { return false }
+        d.live = true
+        win.model.tab_drag = .Some(d)
+        let .Some(from) = td_from(win.model) else { win.model.tab_drag = .None; return false }
+        d.gap = from.to_f32()
+        d.track = ui.motion.Track.rest(d.gap)
+        win.model.reduce_motion = bt_reduce_motion()
+        win.tab_click = .None
+        // Takes the press back from the tab, so its release is no click.
+        let _ = bt_scene_input(mut win, ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0, a: 0, b: 0, t_ns: now_ns }, 0.0, 0.0)
+    }
+    win.model.tab_drag = .Some(d)
+    win.model.dirty = true
+    true
+}
+
+/// Ends the press. Returns whether it was a drag, which leaves the tab where the gap is.
+priv fn td_release(mut win: BtWin, x: f32, y: f32) -> bool {
+    let .Some(d) = win.model.tab_drag else { return false }
+    d.at = if d.side { y } else { x }
+    if td_from(win.model) is .Some(from) { let _ = ly_move_tab(mut win.model.ws, from, td_to(d, td_lane(win.model))) }
+    td_cancel(mut win.model)
+    d.live
+}
+
+/// -1 or 1 while the pointer is at an end of the list with more tabs behind it.
+priv fn td_edge(m: BtWinModel, d: TdDrag, lane: TdLane) -> i64 {
+    let bottom = lane.origin + (lane.end - lane.start - 1).to_f32() * lane.pitch + lane.size
+    if lane.start > 0 && d.at < lane.origin + TD_EDGE_PT {
+        -1
+    } else if lane.end < m.ws.tabs.len() && d.at > bottom - TD_EDGE_PT {
+        1
+    } else {
+        0
+    }
+}
+
+/// Brings the next tab behind an end of the list into view.
+priv fn td_scroll(mut m: BtWinModel, edge: i64) {
+    let .Some(d) = m.tab_drag else { return }
+    if d.side { sb_scroll(mut m, edge); return }
+    let start = td_lane(m).start
+    // The bar centers its tabs around one of them, so the first few steps may show the same ones.
+    while td_lane(m).start == start && (if edge < 0 { d.focus > 0 } else { d.focus + 1 < m.ws.tabs.len() }) {
+        d.focus = if edge < 0 { d.focus - 1 } else { d.focus + 1 }
+        m.tab_drag = .Some(d)
+    }
+}
+
+/// Scrolls and moves the gap while a tab is dragged. Does nothing otherwise.
+priv fn td_tick(mut m: BtWinModel, now_ns: u64) {
+    // Something that opened over the tabs also gets the release of the press.
+    if !(m.overlay is .None) || td_live(m) && td_from(m) is .None { td_cancel(mut m) }
+    if !td_live(m) { return }
+    // Tabs may have closed.
+    if bt_sidebar_w(m) > 0.0 { sb_scroll(mut m, 0) }
+    let .Some(d) = m.tab_drag else { return }
+    let edge = td_edge(m, d, td_lane(m))
+    if edge != 0 && d.scroll_ns > 0 && now_ns >= d.scroll_ns {
+        td_scroll(mut m, edge)
+        m.dirty = true
+        d = m.tab_drag ?? d
+        d.scroll_ns = 0
+    }
+    if edge == 0 { d.scroll_ns = 0 } else if d.scroll_ns == 0 { d.scroll_ns = now_ns + TD_SCROLL_NS }
+    let to = td_to(d, td_lane(m)).to_f32()
+    if d.track.target() != to { d.track.retarget(to, if m.reduce_motion { .Snap } else { .Spring(motion.SWIFT.enter) }, now_ns, 0.005) }
+    let gap = d.track.sample(now_ns).x
+    if gap != d.gap { m.dirty = true }
+    d.gap = gap
+    m.tab_drag = .Some(d)
+}
+
+priv fn td_live(m: BtWinModel) -> bool { if m.tab_drag is .Some(d) { d.live } else { false } }
+
+/// Time by which a drag needs the next frame or scroll step, even if the pointer rests.
+priv fn td_deadline_ns(win: BtWin) -> Option<u64> {
+    let .Some(d) = win.model.tab_drag else { return .None }
+    if !d.live { return .None }
+    if d.gap != d.track.target() { return .Some(win.last_present_ns.saturating_add(dm_MIN_FRAME_NS)) }
+    if d.scroll_ns > 0 { .Some(d.scroll_ns) } else { .None }
+}
+
+/// Keeps a press on a tab of the top bar from moving the window, which macOS would do on its own.
+/// It has to know before the press, so this follows the pointer.
+priv fn td_hold_window(mut win: BtWin) needs { BtWinHostSys } {
+    if !(std.os.target() is .MacOs) { return }
+    let m = win.model
+    let over = win.has_ptr && m.ws.tabs.len() > 1 && bt_sidebar_w(m) <= 0.0 && win.pointer_y < bt_chrome_bar_height(m)
+        && cm_tab_at(win, win.pointer_x, win.pointer_y) is .Some(_)
+    let on = over || td_live(m)
+    if win.window_held == on { return }
+    let _ = BtWinHostSys.hold_window(win.sh.host_handle(), if on { 1 } else { 0 })
+    win.window_held = on
+}
+
+/// Draws the dragged tab over its list.
+priv fn td_draw(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    let .Some(from) = td_from(m) else { return }
+    let .Some(d) = m.tab_drag else { return }
+    let lane = td_lane(m)
+    let pos = td_pos(d, lane)
+    let side_w = bt_sidebar_w(m)
+    let look = sb_look(m, pal)
+    let bar = bar_metrics(m)
+    let bar_h = bt_chrome_bar_height(m)
+    let tab_h = strip_tab_h(bar)
+    let (x, y, w, h): (f32, f32, f32, f32) = if d.side {
+        (SB_PAD_PT, pos, side_w - 2.0 * SB_PAD_PT - HAIRLINE_PT, lane.size)
+    } else {
+        (pos, (bar_h - tab_h) * 0.5, lane.size, tab_h)
+    }
+    let ground = if d.side { look.ground.with_alpha(1.0) } else { ch_bg(pal, 1.0) }
+    v.row("tab_drag", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("lift", ui.Box {
+            w: .Fixed { pt: w }, h: .Fixed { pt: h },
+            // Opaque and on the overlay, because it passes over the text and icons of the other tabs.
+            style: v.style(ui.Style {
+                corners: if d.side { .Squircle } else { .Capsule }, radius: 8.0,
+                bg: .Some(if pal.is_dark { filled(pal, ground, FILL_ON) } else { ground }),
+                border: .Some(rim_color(pal, 0.12, 0.14)), border_w: HAIRLINE_PT,
+                overlay: true, blocks_input: false,
+                shadow_blur: 12.0, shadow_dy: 3.0, shadow_alpha: if pal.is_dark { 0.45 } else { 0.18 },
+            }),
+        }) { mut v =>
+            if d.side { sb_draw_tab(m, pal, look, from, side_w, mut v) } else { draw_strip_tab(m, pal, bar, from, lane.size, .Fill, false, mut v) }
+        }
+    }
+}

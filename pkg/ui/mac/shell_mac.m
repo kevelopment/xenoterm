@@ -4463,6 +4463,15 @@ uint64_t blood_mac_capture_keys(uint64_t host, uint64_t on) {
     return 1;
 }
 
+/// While on, a press in the title bar does not move the window, so the app can drag something there.
+/// AppKit decides at the press, so this has to be on before it.
+uint64_t blood_mac_hold_window(uint64_t host, uint64_t on) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->window || ![NSThread isMainThread]) return 0;
+    s->window.movable = on == 0uLL;
+    return 1;
+}
+
 /// What the key at `key_code` types without modifiers on the current keyboard layout, in upper case;
 /// 0 when it types nothing visible.
 uint64_t blood_mac_key_label(uint64_t key_code) {

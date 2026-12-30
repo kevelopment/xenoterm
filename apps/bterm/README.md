@@ -72,6 +72,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | `worker.blood` | `dm_` / `bt_` | Single-pane threaded PTY worker (`dm_local_worker`) and multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
 | `sidebar.blood` | `sb_` | Vertical tab list, conversation search, and notification badges |
 | `rename.blood` | `rn_` | Renaming a tab in place, in the sidebar or the top bar |
+| `tab_drag.blood` | `td_` | Dragging a tab to another place in the sidebar or the top bar |
 | `context_menu.blood` | `cm_` | Right-click menus of tabs and terminals, and moving a tab to a new window |
 | `drafts.blood` | `dr_` | Reads unsent text from an agent's input box and types it back |
 | `attach.blood` | `at_` | Dropped files and pasted pictures as paths |
@@ -95,6 +96,7 @@ blood build --dev bterm.main -o /tmp/bterm
   `sidebar_width = 240`, drag its edge to resize); `Cmd+B` switches back to the top tab bar.
   Double-click a tab, or press `Cmd+Shift+R` (`Ctrl+Shift+R` elsewhere, `rename_tab` in `[keys]`), to rename the active tab in
   place. Enter or a click elsewhere saves, Escape cancels, and an empty name brings the automatic title back.
+  Drag a tab up or down, or sideways in the top bar, to move it; Escape cancels.
   Each row shows the agent (Claude, omp or pi), the folder and the branch.
   Settings > Appearance > Tab bar picks the top bar, a solid sidebar, or a glass one
   (`sidebar_glass = true`, macOS).

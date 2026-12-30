@@ -326,6 +326,8 @@ priv struct BtWinModel {
     /// Text in the field, kept while it closes.
     priv search_typed: str = "",
     priv reduce_motion: bool = false,
+    /// Tab held down with the pointer, and where it is dragged.
+    priv tab_drag: Option<TdDrag> = .None,
     /// Text of the tab name being edited.
     priv rename: ui.TextField = ui.TextField {},
     /// Recorder of the global hotkey, and what the key of that hotkey types on the current layout.
@@ -1474,17 +1476,20 @@ priv fn draw_tab_overflow_button(
     }
 }
 
-priv fn bt_draw_tab_strip(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v: ui.View<BtMsg>) {
+/// The tabs in view, the space in front of their island, and its width.
+@derive(Copy)
+priv struct TabStrip { priv window: TabWindow, priv lead: f32, priv track_w: f32 }
+
+priv fn tab_strip_place(m: BtWinModel, bar: BarMetrics) -> TabStrip {
     let tab_count = m.ws.tabs.len()
-    let ground = bar_ground(pal, 0.72)
-    let track_fill = bar_track_fill(pal)
     let known_width = width_known(m)
     let right_cap = ch_has_right_caption(m)
     let right_used = bar.actions_width + bar.right_padding
     let strip_width = std.f32.max(0.0, m.win_w - bar.left_padding - right_used - bar.drag_gap)
     let inner_width = std.f32.max(0.0, strip_width - 2.0 * TAB_TRACK_PAD_PT)
+    let focus = if m.tab_drag is .Some(d) && d.live && !d.side { d.focus } else { m.ws.active }
     let window = if known_width {
-        tab_strip_window(tab_count, m.ws.active, inner_width)
+        tab_strip_window(tab_count, focus, inner_width)
     } else {
         TabWindow { start: 0, end: tab_count, tab_width: CH_TAB_MAX_W_PT }
     }
@@ -1492,15 +1497,20 @@ priv fn bt_draw_tab_strip(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v:
     // Center the segmented tab island across the full window whenever both side guards stay clear
     // (on Windows, keep tabs anchored to the left beside the open drag region).
     let guard = std.f32.max(bar.left_padding, right_used) + BAR_GAP_PT
-    if !right_cap && known_width && track_w <= m.win_w - 2.0 * guard {
-        let lead = std.f32.floor((m.win_w - track_w) * 0.5 - bar.left_padding)
-        if lead > 0.0 {
-            v.rect("bar_lead", ui.Box { w: .Fixed { pt: lead }, h: .Fixed { pt: 1.0 } })
-            v.decorative()
-        }
-    }
-    let tab_w = window.tab_width
-    let tab_h = std.f32.max(1.0, bar.pill_height - 2.0 * TAB_TRACK_PAD_PT)
+    let centered = !right_cap && known_width && track_w <= m.win_w - 2.0 * guard
+    let lead: f32 = if centered { std.f32.max(0.0, std.f32.floor((m.win_w - track_w) * 0.5 - bar.left_padding)) } else { 0.0 }
+    TabStrip { window, lead, track_w }
+}
+
+priv fn strip_tab_h(bar: BarMetrics) -> f32 { std.f32.max(1.0, bar.pill_height - 2.0 * TAB_TRACK_PAD_PT) }
+
+/// One tab of the bar. `tab_w` is its width once `w` is laid out.
+priv fn draw_strip_tab(m: BtWinModel, pal: ChPalette, bar: BarMetrics, i: u64, tab_w: f32, w: ui.Sizing, is_hovered: bool, mut v: ui.View<BtMsg>) {
+    let is_active = i == m.ws.active
+    let highlighted = is_active || is_hovered
+    let right_cap = ch_has_right_caption(m)
+    let ground = bar_ground(pal, 0.72)
+    let track_fill = bar_track_fill(pal)
     let label_room = tab_w - 2.0 * (TAB_ACCESSORY_PT + 2.0 * TAB_ACCESSORY_GAP_PT)
     let label_chars = (ch_clamp_f32(label_room, 7.0, CH_TAB_MAX_W_PT) / 7.0).to_u64()
     let active_fill = if pal.is_dark {
@@ -1517,8 +1527,105 @@ priv fn bt_draw_tab_strip(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v:
     }
     let idle_hover = tinted(pal, track_fill, 0.045, 0.04)
     let rim_scale: f32 = if pal.focused { 1.0 } else { 0.5 }
+    let label = bt_tab_label(m, m.ws.tabs[i], i)
+    // The close button takes the pointer inside a hovered tab, so the tab holds this fill itself.
+    let hover_fill = if is_active { active_hover } else { idle_hover }
+    let rest_fill = if is_hovered {
+        hover_fill
+    } else if is_active {
+        active_fill
+    } else {
+        ui.Color.clear()
+    }
+    let tab_style = if is_active {
+        ui.Style {
+            corners: .Capsule, clip_children: true,
+            bg: .Some(rest_fill), hover_bg: .Some(hover_fill), pressed_bg: .Some(filled(pal, track_fill, FILL_PRESS)),
+            border: .Some(rim_color(pal, 0.045 * rim_scale, 0.11 * rim_scale)), border_w: HAIRLINE_PT,
+            shadow_blur: if pal.is_dark { 0.0 } else { 6.0 },
+            shadow_dy: if pal.is_dark { 0.0 } else { 1.0 },
+            shadow_alpha: if pal.is_dark || !pal.focused { 0.0 } else { 0.12 },
+        }
+    } else {
+        ui.Style {
+            corners: .Capsule, clip_children: true,
+            bg: .Some(rest_fill), hover_bg: .Some(hover_fill), pressed_bg: .Some(filled(pal, track_fill, FILL_PRESS)),
+        }
+    }
+    v.stack_ix(i, ui.Box {
+        w, h: .Fixed { pt: strip_tab_h(bar) }, max_w: CH_TAB_MAX_W_PT,
+        style: v.style(tab_style),
+    }) { mut v =>
+        v.on_click(BtMsg.SelectTab(i))
+        v.describe(ch_selection(is_active), "")
+        v.describe_label(label)
+        v.row("tab_row", ui.Box {
+            w: .Fill, h: .Fill, gap: TAB_ACCESSORY_GAP_PT, align: .Center,
+            pad: ui.Insets.xy(TAB_ACCESSORY_GAP_PT, 0.0),
+        }) { mut v =>
+            let trailing_close = right_cap
+            let editing = rn_active(m, i)
+            if !trailing_close && highlighted && !editing {
+                // Leading close button matches native macOS tabs; quiet on active, crisp on hover.
+                let close_ink = if is_hovered { ch_quiet(pal) } else { ch_muted(pal) }
+                ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", .CloseTab(i), TAB_ACCESSORY_PT, 8.5,
+                    hover_fill, close_ink)
+            } else {
+                v.row("tab_unread", ui.Box {
+                    w: .Fixed { pt: TAB_ACCESSORY_PT }, h: .Fixed { pt: TAB_ACCESSORY_PT },
+                    align: .Center, justify: .Center,
+                }) { mut v =>
+                    v.decorative()
+                    if m.ws.tabs[i].unread { ch_dot(mut v, "dot", 5.5, ch_accent(pal, 1.0)) }
+                }
+            }
+            if editing {
+                rn_draw(m, ch_ink(pal), ui.terminal.srgb_to_ui(m.theme.link_color, 1.0), std.f32.max(1.0, label_room), true, mut v)
+            } else {
+                v.text_box("tab_lbl", ch_truncate_utf8(label, label_chars), .Fill, .Hug, v.style(ui.Style {
+                    color: .Some(if is_active && pal.focused { ch_ink(pal) } else { bar_ink(pal) }),
+                    hover_color: .Some(ch_ink(pal)), inherit_hover: true, text_trim: .Cap,
+                    text_align: .Some(.Center),
+                    font: ui.Font.aligned(12.5, if is_active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center),
+                }))
+            }
+            if trailing_close && highlighted && !editing {
+                // Trailing close button matches native Windows tabs while keeping labels centered.
+                let close_ink = if is_hovered { ch_quiet(pal) } else { ch_muted(pal) }
+                ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", .CloseTab(i), TAB_ACCESSORY_PT, 8.5,
+                    hover_fill, close_ink)
+            } else {
+                // Mirror the leading accessory slot so every tab title stays optically centered.
+                v.spacer("tab_balance", .Fixed { pt: TAB_ACCESSORY_PT }, .Fixed { pt: 1.0 })
+            }
+        }
+        if tab_progress(m, m.ws.tabs[i]) is .Some(prog) {
+            // Inset past the capsule ends, which would otherwise clip the line.
+            v.col("tab_prog_slot", ui.Box {
+                w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.xy(TAB_PROGRESS_INSET_PT, 0.0),
+            }) { v =>
+                v.decorative()
+                draw_progress_bar(mut v, "tab_prog", ui.Color.clear(), progress_color(pal, prog.state), prog,
+                    std.f32.max(1.0, tab_w - 2.0 * TAB_PROGRESS_INSET_PT))
+            }
+        }
+    }
+}
+
+priv fn bt_draw_tab_strip(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v: ui.View<BtMsg>) {
+    let tab_count = m.ws.tabs.len()
+    let track_fill = bar_track_fill(pal)
+    let known_width = width_known(m)
+    let strip = tab_strip_place(m, bar)
+    let window = strip.window
+    if strip.lead > 0.0 {
+        v.rect("bar_lead", ui.Box { w: .Fixed { pt: strip.lead }, h: .Fixed { pt: 1.0 } })
+        v.decorative()
+    }
+    let tab_w = window.tab_width
+    let dragged = td_from(m)
     v.row("bt_tabs", ui.Box {
-        w: if known_width { .Fixed { pt: track_w } } else { .Fill },
+        w: if known_width { .Fixed { pt: strip.track_w } } else { .Fill },
         h: .Fixed { pt: bar.pill_height }, gap: TAB_SEPARATOR_GAP_PT, align: .Center,
         pad: ui.Insets.all(TAB_TRACK_PAD_PT),
         style: v.style(ui.Style {
@@ -1530,106 +1637,36 @@ priv fn bt_draw_tab_strip(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v:
             let badge = overflow_badge_for(m.ws.tabs.view_of(), 0, window.start)
             draw_tab_overflow_button(mut v, pal, .Previous, window.start - 1, badge)
         }
-        let previous_highlighted = false
-        for i in window.start..window.end {
-            let is_active = i == m.ws.active
-            let tab_id = v.scope_id().index(i)
-            let is_hovered = v.hover_within(tab_id)
-            let highlighted = is_active || is_hovered
-            if i > window.start {
-                // Keep the separator slot fixed-width and toggle only its fill so hovering never shifts tabs.
-                let line = if highlighted || previous_highlighted { ui.Color.clear() } else { rim_color(pal, 0.032, 0.14) }
-                v.col_ix(i + TAB_SEPARATOR_KEY_OFFSET, ui.Box {
-                    w: .Fixed { pt: TAB_SEPARATOR_WIDTH_PT },
-                    h: .Fixed { pt: TAB_SEPARATOR_HEIGHT_PT },
-                    style: v.style(ui.Style { bg: .Some(line) }),
-                }) { v =>
-                    v.decorative()
-                }
+        if dragged is .Some(from) {
+            // Widths leave out the gap the row puts around each child.
+            let pitch = tab_w + TAB_SLOT_GAP_PT
+            let x: f32 = -TAB_SEPARATOR_GAP_PT
+            for (i, at) in td_places(m, from) {
+                v.spacer("gap${i}", .Fixed { pt: std.f32.max(0.0, at * pitch - x - 2.0 * TAB_SEPARATOR_GAP_PT) }, .Fixed { pt: 1.0 })
+                draw_strip_tab(m, pal, bar, i, tab_w, .Fixed { pt: tab_w }, false, mut v)
+                x = at * pitch + tab_w
             }
-            previous_highlighted = highlighted
-            let label = bt_tab_label(m, m.ws.tabs[i], i)
-            // The close button takes the pointer inside a hovered tab, so the tab holds this fill itself.
-            let hover_fill = if is_active { active_hover } else { idle_hover }
-            let rest_fill = if is_hovered {
-                hover_fill
-            } else if is_active {
-                active_fill
-            } else {
-                ui.Color.clear()
-            }
-            let tab_style = if is_active {
-                ui.Style {
-                    corners: .Capsule, clip_children: true,
-                    bg: .Some(rest_fill), hover_bg: .Some(hover_fill), pressed_bg: .Some(filled(pal, track_fill, FILL_PRESS)),
-                    border: .Some(rim_color(pal, 0.045 * rim_scale, 0.11 * rim_scale)), border_w: HAIRLINE_PT,
-                    shadow_blur: if pal.is_dark { 0.0 } else { 6.0 },
-                    shadow_dy: if pal.is_dark { 0.0 } else { 1.0 },
-                    shadow_alpha: if pal.is_dark || !pal.focused { 0.0 } else { 0.12 },
-                }
-            } else {
-                ui.Style {
-                    corners: .Capsule, clip_children: true,
-                    bg: .Some(rest_fill), hover_bg: .Some(hover_fill), pressed_bg: .Some(filled(pal, track_fill, FILL_PRESS)),
-                }
-            }
-            v.stack_ix(i, ui.Box {
-                w: .Fill, h: .Fixed { pt: tab_h }, max_w: CH_TAB_MAX_W_PT,
-                style: v.style(tab_style),
-            }) { mut v =>
-                v.on_click(BtMsg.SelectTab(i))
-                v.describe(ch_selection(is_active), "")
-                v.describe_label(label)
-                v.row("tab_row", ui.Box {
-                    w: .Fill, h: .Fill, gap: TAB_ACCESSORY_GAP_PT, align: .Center,
-                    pad: ui.Insets.xy(TAB_ACCESSORY_GAP_PT, 0.0),
-                }) { mut v =>
-                    let trailing_close = right_cap
-                    let editing = rn_active(m, i)
-                    if !trailing_close && highlighted && !editing {
-                        // Leading close button matches native macOS tabs; quiet on active, crisp on hover.
-                        let close_ink = if is_hovered { ch_quiet(pal) } else { ch_muted(pal) }
-                        ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", .CloseTab(i), TAB_ACCESSORY_PT, 8.5,
-                            hover_fill, close_ink)
-                    } else {
-                        v.row("tab_unread", ui.Box {
-                            w: .Fixed { pt: TAB_ACCESSORY_PT }, h: .Fixed { pt: TAB_ACCESSORY_PT },
-                            align: .Center, justify: .Center,
-                        }) { mut v =>
-                            v.decorative()
-                            if m.ws.tabs[i].unread { ch_dot(mut v, "dot", 5.5, ch_accent(pal, 1.0)) }
-                        }
-                    }
-                    if editing {
-                        rn_draw(m, ch_ink(pal), ui.terminal.srgb_to_ui(m.theme.link_color, 1.0), std.f32.max(1.0, label_room), true, mut v)
-                    } else {
-                        v.text_box("tab_lbl", ch_truncate_utf8(label, label_chars), .Fill, .Hug, v.style(ui.Style {
-                            color: .Some(if is_active && pal.focused { ch_ink(pal) } else { bar_ink(pal) }),
-                            hover_color: .Some(ch_ink(pal)), inherit_hover: true, text_trim: .Cap,
-                            text_align: .Some(.Center),
-                            font: ui.Font.aligned(12.5, if is_active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center),
-                        }))
-                    }
-                    if trailing_close && highlighted && !editing {
-                        // Trailing close button matches native Windows tabs while keeping labels centered.
-                        let close_ink = if is_hovered { ch_quiet(pal) } else { ch_muted(pal) }
-                        ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", .CloseTab(i), TAB_ACCESSORY_PT, 8.5,
-                            hover_fill, close_ink)
-                    } else {
-                        // Mirror the leading accessory slot so every tab title stays optically centered.
-                        v.spacer("tab_balance", .Fixed { pt: TAB_ACCESSORY_PT }, .Fixed { pt: 1.0 })
-                    }
-                }
-                if tab_progress(m, m.ws.tabs[i]) is .Some(prog) {
-                    // Inset past the capsule ends, which would otherwise clip the line.
-                    v.col("tab_prog_slot", ui.Box {
-                        w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.xy(TAB_PROGRESS_INSET_PT, 0.0),
+            v.spacer("rest", .Fill, .Fixed { pt: 1.0 })
+        } else {
+            let previous_highlighted = false
+            for i in window.start..window.end {
+                let is_active = i == m.ws.active
+                let tab_id = v.scope_id().index(i)
+                let is_hovered = v.hover_within(tab_id)
+                let highlighted = is_active || is_hovered
+                if i > window.start {
+                    // Keep the separator slot fixed-width and toggle only its fill so hovering never shifts tabs.
+                    let line = if highlighted || previous_highlighted { ui.Color.clear() } else { rim_color(pal, 0.032, 0.14) }
+                    v.col_ix(i + TAB_SEPARATOR_KEY_OFFSET, ui.Box {
+                        w: .Fixed { pt: TAB_SEPARATOR_WIDTH_PT },
+                        h: .Fixed { pt: TAB_SEPARATOR_HEIGHT_PT },
+                        style: v.style(ui.Style { bg: .Some(line) }),
                     }) { v =>
                         v.decorative()
-                        draw_progress_bar(mut v, "tab_prog", ui.Color.clear(), progress_color(pal, prog.state), prog,
-                            std.f32.max(1.0, tab_w - 2.0 * TAB_PROGRESS_INSET_PT))
                     }
                 }
+                previous_highlighted = highlighted
+                draw_strip_tab(m, pal, bar, i, tab_w, .Fill, is_hovered, mut v)
             }
         }
         if window.end < tab_count {
@@ -3744,6 +3781,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
         }
         // Beside the bar as well, so its edge runs the full height of the window.
         if side_w > 0.0 { bt_draw_sidebar(m, pal, side_w, mut v) }
+        td_draw(m, pal, mut v)
         bt_draw_toasts(m, pal, bar_h, mut v)
         match m.overlay {
             .None | .Search { .. } | .Rename { .. } => {}

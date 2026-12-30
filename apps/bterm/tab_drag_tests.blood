@@ -1,0 +1,271 @@
+/// Dragging tabs: what counts as a drag, where a tab lands, and what ends a drag without moving anything.
+namespace bterm
+
+priv fn tdt_rows() -> ui.Id { ui.key("bt_root").child("bt_sidebar").child("body").child("rows") }
+
+priv fn tdt_strip() -> ui.Id { ui.key("bt_root").child("bt_main").child("bt_bar_wrap").child("bt_bar").child("bt_tabs") }
+
+priv fn tdt_ev(kind: u32, x: f32, y: f32) -> ui.engine.HostEvent {
+    dmtm_host_event(kind, 0, (x * 16.0).to_i32(), (y * 16.0).to_i32())
+}
+
+priv fn tdt_send(mut app: BtApp, kind: u32, x: f32, y: f32, mux: view BtMux) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let _ = bt_handle_host_event(mut app, app.wins[0].model.win_id, tdt_ev(kind, x, y), "", mux, 1000)
+    cmt_draw(mut app.wins[0])
+}
+
+/// The tabs in order, by the number they started with.
+priv fn tdt_order(m: BtWinModel) -> str {
+    let out = ""
+    for t in m.ws.tabs.view_of() { out.push("${ly_tab_raw(t.id)} ") }
+    out
+}
+
+/// A window whose `tabs` tabs are in the sidebar or in the top bar, already drawn.
+priv fn tdt_app(tabs: u64, side: bool) -> Option<BtApp> needs { ui.WindowHost } {
+    let .Some(app) = rnt_app() else { return .None }
+    let m = sbt_model(tabs)
+    m.win_w = 800.0
+    m.win_h = 600.0
+    m.is_focused = true
+    if !side { m.sidebar_w = 0.0 }
+    app.wins[0].model = move m
+    sb_follow_active(mut app.wins[0].model)
+    cmt_draw(mut app.wins[0])
+    .Some(move app)
+}
+
+test "the places a drag works with are the ones the tabs are drawn at" {
+    for tabs in [2u64, 3, 40] {
+        for side in [true, false] {
+            let m = sbt_model(tabs)
+            if !side { m.sidebar_w = 0.0 }
+            sb_follow_active(mut m)
+            let lane = td_lane(m)
+            let (scene, _) = open_scene(m, 4096, .Dark)
+            defer scene.close()
+            for i in lane.start..lane.end {
+                let .Some(r) = scene.rect_of((if side { tdt_rows() } else { tdt_strip() }).index(i)) else { assert false; return }
+                let at = lane.origin + (i - lane.start).to_f32() * lane.pitch
+                assert ((if side { r.y } else { r.x }) - at).abs() < 0.51
+                assert ((if side { r.h } else { r.w }) - lane.size).abs() < 0.51
+            }
+        }
+    }
+}
+
+test "a dragged tab lands where it is dropped, with its name, badge and sleep, and the active tab stays active" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for side in [true, false] {
+            let .Some(app) = tdt_app(4, side) else { assert false; return }
+            defer bt_consume_app(move app)
+            app.wins[0].model.ws.tabs[0].title = .Some("Mine")
+            app.wins[0].model.ws.tabs[0].alerts = 3
+            app.wins[0].model.panes[0].agent = .Some(.Claude)
+            app.wins[0].model.panes[0].rest = .Asleep { left: true, since_ns: 0 }
+            let ids: Vec<u64> = []
+            for t in app.wins[0].model.ws.tabs.view_of() { ids.push(ly_tab_raw(t.id)) }
+            let active = ids[3]
+            let lane = td_lane(app.wins[0].model)
+            let along = lane.origin + 40.0
+            let (x, y): (f32, f32) = if side { (60.0, lane.origin + 20.0) } else { (along, 26.0) }
+            tdt_send(mut app, ui.engine.EV_DOWN, x, y, mux)
+            assert !td_live(app.wins[0].model)
+            let step = lane.pitch * 2.0
+            let (tx, ty): (f32, f32) = if side { (x, y + step) } else { (x + step, y) }
+            tdt_send(mut app, ui.engine.EV_MOVE, tx, ty, mux)
+            // Nothing has moved yet, only the picture.
+            assert td_live(app.wins[0].model) && ly_tab_raw(app.wins[0].model.ws.tabs[0].id) == ids[0]
+            tdt_send(mut app, ui.engine.EV_UP, tx, ty, mux)
+            let m = app.wins[0].model
+            assert m.tab_drag is .None && tdt_order(m) == "${ids[1]} ${ids[2]} ${ids[0]} ${ids[3]} "
+            assert ly_tab_raw(m.ws.tabs[m.ws.active].id) == active
+            assert bt_custom_label(m.ws.tabs[2]) == "Mine" && m.ws.tabs[2].alerts == 3
+            assert sb_tab_state(m, 2) == .Asleep
+            // And back to the front, dropped far outside of the list.
+            let at = lane.origin + step + 20.0
+            let (bx, by): (f32, f32) = if side { (60.0, at) } else { (at + 20.0, 26.0) }
+            tdt_send(mut app, ui.engine.EV_DOWN, bx, by, mux)
+            let (ox, oy): (f32, f32) = if side { (900.0, -50.0) } else { (-300.0, 700.0) }
+            tdt_send(mut app, ui.engine.EV_MOVE, ox, oy, mux)
+            tdt_send(mut app, ui.engine.EV_UP, ox, oy, mux)
+            assert app.wins[0].model.ws.tabs.len() == 4 && ly_tab_raw(app.wins[0].model.ws.tabs[0].id) == ids[0]
+            assert ly_tab_raw(app.wins[0].model.ws.tabs[app.wins[0].model.ws.active].id) == active
+        }
+    } }
+}
+
+test "clicks, double clicks and the close button work as before, even with a shaky hand" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = tdt_app(3, true) else { assert false; return }
+        defer bt_consume_app(move app)
+        app.cfg.confirm_close_tab = false
+        let order = tdt_order(app.wins[0].model)
+        let y = td_lane(app.wins[0].model).origin + 20.0
+        tdt_send(mut app, ui.engine.EV_DOWN, 60.0, y, mux)
+        tdt_send(mut app, ui.engine.EV_MOVE, 70.0, y + 3.0, mux)
+        tdt_send(mut app, ui.engine.EV_UP, 70.0, y + 3.0, mux)
+        assert app.wins[0].model.ws.active == 0 && app.wins[0].model.tab_drag is .None
+        tdt_send(mut app, ui.engine.EV_DOWN, 60.0, y, mux)
+        tdt_send(mut app, ui.engine.EV_UP, 60.0, y, mux)
+        assert app.wins[0].model.overlay is .Rename { .. }
+        // A press on another tab saves the name and can start a drag.
+        tdt_send(mut app, ui.engine.EV_DOWN, 60.0, y + SB_ROW_PT, mux)
+        assert app.wins[0].model.overlay is .None && app.wins[0].model.tab_drag is .Some(_)
+        tdt_send(mut app, ui.engine.EV_MOVE, 60.0, y, mux)
+        assert td_live(app.wins[0].model)
+        tdt_send(mut app, ui.engine.EV_MOVE, 60.0, y + SB_ROW_PT, mux)
+        tdt_send(mut app, ui.engine.EV_UP, 60.0, y + SB_ROW_PT, mux)
+        assert tdt_order(app.wins[0].model) == order && app.wins[0].model.ws.active == 0
+        // The close button is no handle.
+        tdt_send(mut app, ui.engine.EV_MOVE, 60.0, y, mux)
+        let .Some(close) = app.wins[0].scene.rect_of(tdt_rows().index(0).child("tab_close")) else { assert false; return }
+        tdt_send(mut app, ui.engine.EV_DOWN, close.x + 5.0, close.y + 5.0, mux)
+        assert app.wins[0].model.tab_drag is .None
+        tdt_send(mut app, ui.engine.EV_MOVE, close.x + 5.0, close.y + 90.0, mux)
+        assert !td_live(app.wins[0].model)
+        tdt_send(mut app, ui.engine.EV_UP, close.x + 5.0, close.y + 90.0, mux)
+        assert tdt_order(app.wins[0].model) == order
+        // The edge of the sidebar still resizes it.
+        tdt_send(mut app, ui.engine.EV_DOWN, 239.0, y, mux)
+        assert app.wins[0].dragging && app.wins[0].model.tab_drag is .None
+    } }
+}
+
+test "Escape, a lost focus and a lost tab end a drag without moving or selecting anything" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = tdt_app(4, true) else { assert false; return }
+        defer bt_consume_app(move app)
+        let order = tdt_order(app.wins[0].model)
+        let y = td_lane(app.wins[0].model).origin + 20.0
+        for how in 0..3 {
+            tdt_send(mut app, ui.engine.EV_DOWN, 60.0, y, mux)
+            tdt_send(mut app, ui.engine.EV_MOVE, 60.0, y + 90.0, mux)
+            assert td_live(app.wins[0].model)
+            if how == 0 {
+                rnt_key(mut app, 0, ui.engine.HOST_KEY_ESCAPE, mux)
+                // Held down, it does not reach the terminal either.
+                assert app.wins[0].closing_keys.contains(ui.engine.HOST_KEY_ESCAPE)
+            } else if how == 1 {
+                tdt_send(mut app, ui.engine.EV_BLUR, 0.0, 0.0, mux)
+            } else {
+                // Another layout has other places.
+                app.wins[0].model.sidebar_w = 0.0
+                bt_tick_windows(mut app, mux, 2000)
+                app.wins[0].model.sidebar_w = 240.0
+            }
+            assert app.wins[0].model.tab_drag is .None
+            tdt_send(mut app, ui.engine.EV_MOVE, 60.0, y + 130.0, mux)
+            assert app.wins[0].model.tab_drag is .None
+            tdt_send(mut app, ui.engine.EV_UP, 60.0, y, mux)
+            assert tdt_order(app.wins[0].model) == order && app.wins[0].model.ws.active == 3
+        }
+        // A press that a palette took over does not come back as a drag.
+        tdt_send(mut app, ui.engine.EV_DOWN, 60.0, y, mux)
+        app.wins[0].model.overlay = .Palette { query: "", selected: 0 }
+        bt_tick_windows(mut app, mux, 2500)
+        app.wins[0].model.overlay = .None
+        assert app.wins[0].model.tab_drag is .None
+        tdt_send(mut app, ui.engine.EV_UP, 300.0, y, mux)
+        // Tabs that close around the dragged one leave it dragged. Its own end ends the drag.
+        tdt_send(mut app, ui.engine.EV_DOWN, 60.0, y + SB_ROW_PT, mux)
+        tdt_send(mut app, ui.engine.EV_MOVE, 60.0, y + SB_ROW_PT * 2.0, mux)
+        let raw = ly_tab_raw(app.wins[0].model.ws.tabs[1].id)
+        let _ = ly_close_tab(mut app.wins[0].model.ws, 0)
+        bt_tick_windows(mut app, mux, 3000)
+        assert td_from(app.wins[0].model) == .Some(0)
+        cmt_draw(mut app.wins[0])
+        tdt_send(mut app, ui.engine.EV_UP, 60.0, y + SB_ROW_PT * 2.0, mux)
+        assert ly_tab_raw(app.wins[0].model.ws.tabs[2].id) == raw
+        tdt_send(mut app, ui.engine.EV_DOWN, 60.0, y, mux)
+        tdt_send(mut app, ui.engine.EV_MOVE, 60.0, y + SB_ROW_PT, mux)
+        let _ = ly_close_tab(mut app.wins[0].model.ws, 0)
+        cmt_draw(mut app.wins[0])
+        bt_tick_windows(mut app, mux, 4000)
+        assert app.wins[0].model.tab_drag is .None && app.wins[0].model.ws.tabs.len() == 2
+    } }
+}
+
+test "the others make room one step at a time and a resting drag asks for no frames" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = tdt_app(4, true) else { assert false; return }
+        defer bt_consume_app(move app)
+        let ms: u64 = 1000000
+        assert td_deadline_ns(app.wins[0]) is .None
+        let y = td_lane(app.wins[0].model).origin + 20.0
+        tdt_send(mut app, ui.engine.EV_DOWN, 60.0, y, mux)
+        assert td_deadline_ns(app.wins[0]) is .None
+        tdt_send(mut app, ui.engine.EV_MOVE, 60.0, y + SB_ROW_PT, mux)
+        td_tick(mut app.wins[0].model, 1000 * ms)
+        assert td_deadline_ns(app.wins[0]) is .Some(_)
+        td_tick(mut app.wins[0].model, 1050 * ms)
+        let half = td_places(app.wins[0].model, 0)
+        assert half[0].0 == 1 && half[0].1 > 0.0 && half[0].1 < 1.0 && half[1].1 == 2.0
+        td_tick(mut app.wins[0].model, 2000 * ms)
+        let done = td_places(app.wins[0].model, 0)
+        assert done[0].1 == 0.0 && done[1].1 == 2.0 && done[2].1 == 3.0
+        assert td_deadline_ns(app.wins[0]) is .None
+        app.wins[0].model.dirty = false
+        td_tick(mut app.wins[0].model, 2100 * ms)
+        assert !app.wins[0].model.dirty
+        cmt_draw(mut app.wins[0])
+        let lane = td_lane(app.wins[0].model)
+        let .Some(a) = app.wins[0].scene.rect_of(tdt_rows().index(1)) else { assert false; return }
+        let .Some(b) = app.wins[0].scene.rect_of(tdt_rows().index(2)) else { assert false; return }
+        assert (a.y - lane.origin).abs() < 0.51 && (b.y - lane.origin - 2.0 * SB_ROW_PT).abs() < 0.51
+        let .Some(lift) = app.wins[0].scene.rect_of(ui.key("bt_root").child("tab_drag").child("lift")) else { assert false; return }
+        assert (lift.y - lane.origin - SB_ROW_PT).abs() < 0.51 && lift.h == lane.size
+        // Reduce Motion skips the way there.
+        app.wins[0].model.reduce_motion = true
+        app.wins[0].model.tab_drag = .Some(TdDrag { at: y + 2.0 * SB_ROW_PT, ..app.wins[0].model.tab_drag ?? TdDrag { tab: 0, side: true, pressed: 0.0, grab: 0.0, at: 0.0, focus: 0 } })
+        td_tick(mut app.wins[0].model, 2200 * ms)
+        assert td_places(app.wins[0].model, 0)[1].1 == 1.0
+    } }
+}
+
+test "a long list scrolls while the pointer is at its end and lands the tab there" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for side in [true, false] {
+            let .Some(app) = tdt_app(40, side) else { assert false; return }
+            defer bt_consume_app(move app)
+            let _ = ly_select_tab(mut app.wins[0].model.ws, 0)
+            sb_follow_active(mut app.wins[0].model)
+            cmt_draw(mut app.wins[0])
+            let raw = ly_tab_raw(app.wins[0].model.ws.tabs[1].id)
+            let active = ly_tab_raw(app.wins[0].model.ws.tabs[0].id)
+            let lane = td_lane(app.wins[0].model)
+            assert lane.start == 0 && lane.end < 40
+            let at = lane.origin + lane.pitch + 30.0
+            let (x, y): (f32, f32) = if side { (60.0, at) } else { (at, 26.0) }
+            tdt_send(mut app, ui.engine.EV_DOWN, x, y, mux)
+            let (fx, fy): (f32, f32) = if side { (60.0, 640.0) } else { (840.0, 26.0) }
+            tdt_send(mut app, ui.engine.EV_MOVE, fx, fy, mux)
+            let now: u64 = 1000000000
+            td_tick(mut app.wins[0].model, now)
+            // Not at once, so a tab can be put at the end of what is in view.
+            assert td_lane(app.wins[0].model).start == 0
+            for _ in 0..200 {
+                now += TD_SCROLL_NS
+                let before = td_lane(app.wins[0].model).start
+                td_tick(mut app.wins[0].model, now)
+                sb_follow_active(mut app.wins[0].model)
+                assert td_lane(app.wins[0].model).start <= before + 2
+                cmt_draw(mut app.wins[0])
+            }
+            assert td_lane(app.wins[0].model).end == 40 && td_deadline_ns(app.wins[0]) is .None
+            tdt_send(mut app, ui.engine.EV_UP, fx, fy, mux)
+            assert ly_tab_raw(app.wins[0].model.ws.tabs[39].id) == raw
+            assert ly_tab_raw(app.wins[0].model.ws.tabs[app.wins[0].model.ws.active].id) == active
+        }
+    } }
+}

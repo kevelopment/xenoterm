@@ -104,10 +104,17 @@ priv fn sb_animate_search(mut m: BtWinModel, now_ns: u64) -> bool {
 /// Rows that fit on screen right now, never less than one.
 priv fn sb_fit(m: BtWinModel) -> u64 { sb_fit_below(m, sb_search_h(m)) }
 
+/// Height above the first row when the search row takes `search_h`.
+priv fn sb_head_h(m: BtWinModel, search_h: f32) -> f32 {
+    sb_strip_h(m) + search_h + (if sb_waiting(m) > 0 { SB_WAITING_PT } else { 0.0 })
+}
+
+/// Where the first row starts right now.
+priv fn sb_list_top(m: BtWinModel) -> f32 { sb_head_h(m, sb_search_h(m)) }
+
 /// Rows that fit when the search row takes `search_h`.
 priv fn sb_fit_below(m: BtWinModel, search_h: f32) -> u64 {
-    let waiting = if sb_waiting(m) > 0 { SB_WAITING_PT } else { 0.0 }
-    let room = m.win_h - sb_strip_h(m) - search_h - SB_PAD_PT - waiting
+    let room = m.win_h - sb_head_h(m, search_h) - SB_PAD_PT
     if !std.f32.is_finite(room) || room < SB_ROW_PT { return 1 }
     (room / SB_ROW_PT).to_u64()
 }
@@ -247,7 +254,8 @@ priv fn sb_refresh_hits(mut m: BtWinModel, query: str) {
 /// Keeps the active tab in view after it changes and the scroll position inside the list.
 priv fn sb_follow_active(mut m: BtWinModel) {
     let count = m.ws.tabs.len()
-    if count == 0 || m.ws.active >= count { return }
+    // A dragged tab keeps the list where it is.
+    if count == 0 || m.ws.active >= count || td_live(m) { return }
     let id = ly_tab_raw(m.ws.tabs[m.ws.active].id)
     let fit = sb_fit_below(m, 0.0)
     if m.sb_seen != .Some((id, count, fit)) {
@@ -596,10 +604,18 @@ priv fn bt_draw_sidebar(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.Vie
             }
             let waiting = sb_waiting(m)
             if waiting > 0 { sb_draw_waiting(m, look, waiting, mut v) }
-            v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: SB_ROW_GAP_PT, pad: ui.Insets.xy(SB_PAD_PT, 0.0) }) { mut v =>
+            let dragged = td_from(m)
+            v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: if dragged is .Some(_) { 0.0 } else { SB_ROW_GAP_PT }, pad: ui.Insets.xy(SB_PAD_PT, 0.0) }) { mut v =>
                 let fit = sb_fit(m)
                 match search {
-                    .None => {
+                    .None => if dragged is .Some(from) {
+                        let y: f32 = 0.0
+                        for (i, at) in td_places(m, from) {
+                            v.spacer("gap${i}", .Fill, .Fixed { pt: std.f32.max(0.0, at * SB_ROW_PT - y) })
+                            sb_draw_tab(m, pal, look, i, width, mut v)
+                            y = (at + 1.0) * SB_ROW_PT - SB_ROW_GAP_PT
+                        }
+                    } else {
                         let count = m.ws.tabs.len()
                         let start = if m.sb_top < count { m.sb_top } else { 0 }
                         let end = if start + fit < count { start + fit } else { count }
