@@ -70,6 +70,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | `inspector.blood` | `bt_insp_` | Pure Terminal Inspector snapshot model and overlay drawer (pending wiring into `main.blood`) |
 | `worker.blood` | `dm_` / `bt_` | Single-pane threaded PTY worker (`dm_local_worker`) and multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
 | `sidebar.blood` | `sb_` | Vertical tab list, conversation search, and notification badges |
+| `drafts.blood` | `dr_` | Reads unsent text from an agent's input box and types it back |
 | `agents.blood` | `ag_` | Launcher entries, agent status, sleep and resume, saved tabs, and repository lookup |
 | `sessions.blood` | `ss_` | Conversation index for Claude Code, omp, and pi |
 | `main.blood` | `dm_` / `bt_` | `bterm.main` entry point, multi-window/tab/split app host (`bt_run_app`), and single-pane host (`dm_run_single`) |
@@ -102,10 +103,12 @@ blood build --dev bterm.main -o /tmp/bterm
   through a hook that Xenoterm passes with `--settings` when it starts the session; your own settings
   are not changed. Sessions you start by hand, omp and pi only report working and idle.
 - **Sleep & restore:** `Cmd+Shift+S` (`Ctrl+Shift+S`) stops an idle Claude Code, omp or pi session and
-  keeps its tab; opening the tab resumes it. Text typed but not sent is lost. An agent that works, waits
+  keeps its tab; opening the tab resumes it. Text typed but not sent is typed back then.
+  An agent that works, waits
   for an answer or still runs a command is left alone. Set `sleep_after_minutes` above 0
   to put idle background tabs to sleep automatically. `restore_tabs = true` reopens the tabs of the last run from `tabs.tsv`
-  next to the config file, with agents asleep until their tab is opened; splits are not restored.
+  next to the config file, with agents asleep until their tab is opened; split panes and unsent text come back too.
+  An agent stays awake while its input box holds attachments or more text than it shows, because that cannot be kept.
 - **Appearance:** `appearance = "light" | "dark" | "system"` picks which half of
   `theme = "light:<name>,dark:<name>"` is used. `system` follows macOS and counts as dark elsewhere.
 - **Configuration & hot-reload:** by default `bterm` loads and saves its TOML config at

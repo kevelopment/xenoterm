@@ -107,7 +107,7 @@ priv fn sb_title_state(title: str) -> (SbState, str) {
 
 priv fn sb_tab_state(m: BtWinModel, i: u64) -> SbState {
     let pane = m.ws.tabs[i].focused
-    if ag_find_dormant(m, pane) is .Some(di) { return if m.dormant[di].agent is .Some(_) { .Asleep } else { .None } }
+    if ag_find_dormant(m, pane) is .Some(di) { return if m.dormant[di].saved.agent is .Some(_) { .Asleep } else { .None } }
     for p in ly_tab_panes(m.ws.tabs[i]) {
         if bt_find_pane_idx(m.panes.view_of(), p) is .Some(pi) && m.panes[pi].blocked { return .Blocked }
     }
@@ -149,7 +149,7 @@ priv fn sb_folder(m: BtWinModel, cwd: str) -> str {
 priv fn sb_tab_cwd(m: BtWinModel, tab: LyTab) -> str {
     match bt_find_pane_idx(m.panes.view_of(), tab.focused) {
         .Some(pi) => m.panes[pi].cwd.clone(),
-        .None => match ag_find_dormant(m, tab.focused) { .Some(di) => m.dormant[di].cwd.clone(), .None => "" },
+        .None => match ag_find_dormant(m, tab.focused) { .Some(di) => m.dormant[di].saved.cwd.clone(), .None => "" },
     }
 }
 

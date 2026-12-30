@@ -2092,6 +2092,7 @@ priv struct BtApp {
     /// Whether this run saves its tabs, and what it saved last.
     priv keeps_tabs: bool = false,
     priv saved_tabs: str = "",
+    priv drafts_ns: u64 = 0,
     inline_locals: Vec<BtInlineLocal>,
     ev_buf: buf<ui.engine.HostEvent>,
     rx_buf: std.bytes.Bytes,
@@ -5384,7 +5385,10 @@ priv fn bt_handle_msg(
                             }
                         }
                     }
-                    .CloseWindow => bt_close_window_force(mut app, win_id, mux),
+                    .CloseWindow => {
+                        ag_save_last(mut app)
+                        bt_close_window_force(mut app, win_id, mux)
+                    }
                     .QuitApp => { app.quitting = true }
                     .ImportGhostty => {
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
@@ -6909,7 +6913,7 @@ priv fn bt_run_app_inner(
     let init_cwd: str = app.initial_cwd.clone()
     let restored: Vec<AgSavedTab> = if app.keeps_tabs && app.cfg.restore_tabs { ag_load_tabs(app.cfg_store.path) } else { [] }
     let front = ag_front_tab(restored.view_of())
-    if restored.len() > 0 { init_cwd = ag_existing_dir(restored[front].cwd) }
+    if restored.len() > 0 { init_cwd = ag_existing_dir(restored[front].panes[restored[front].focused].cwd) }
     let first_id: u64 = match bt_open_window_result(mut app, mux, false, parsed.cols, parsed.rows, init_cwd, init_cmd, false, now0) {
         .Ok(id) => id,
         .Err(msg) => {
@@ -7015,6 +7019,7 @@ priv fn bt_run_app_inner(
         }
         bt_reconcile_hotkey_and_liveness(mut app, mux, post_ns)
     }
+    ag_save_last(mut app)
     bt_close_all(mut app, mux)
     dm_finish_cmd_exit_code(true, app.initial_cmd_exit_code)
 }

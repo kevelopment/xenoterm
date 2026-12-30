@@ -1,0 +1,49 @@
+/// Reading unsent text out of the input boxes of the supported agents.
+namespace bterm
+
+/// Screen of 40 columns with `lines` on it and the cursor at the end of line `at`.
+priv fn drt_read(agent: SsAgent, lines: [str], at: u64) -> DrBox {
+    let t = vt.Terminal.new(16, 40)
+    for i in 0..lines.len() {
+        t.feed(std.bytes.of_str("\u{1b}[${i + 1};1H").view_of())
+        let line = if lines[i] == "-" { "────────────────────────────────────────" } else { lines[i] }
+        t.feed(std.bytes.of_str(line).view_of())
+    }
+    t.feed(std.bytes.of_str("\u{1b}[${at + 1};3H").view_of())
+    dr_read(t, agent)
+}
+
+test "an empty input box is empty, with or without a hint" {
+    assert drt_read(.Claude, ["Hello", "-", "❯ ", "-", "  auto mode"], 2) == .Text("")
+    assert drt_read(.Claude, ["-", "❯ \u{1b}[7mT\u{1b}[0;2mry a test\u{1b}[0m", "-"], 1) == .Text("")
+    assert drt_read(.Claude, ["-", "❯\u{a0}typed", "-"], 1) == .Text("typed") && drt_read(.Claude, ["-", "❯é", "-"], 1) == .Hidden
+    assert drt_read(.Omp, ["-", "❯            keys to change effort", "-"], 1) == .Text("")
+    assert drt_read(.Pi, ["-", "", "-", "~/x"], 1) == .Text("")
+}
+
+test "wrapped lines join and typed line breaks stay" {
+    let wrapped = ["-", "❯ alpha beta gamma delta epsilon zeta", "  eta theta", "", "    indented", "  end", "-"]
+    assert drt_read(.Claude, wrapped, 5) == .Text("alpha beta gamma delta epsilon zeta eta theta\n\n  indented\nend")
+    assert drt_read(.Omp, ["-", "❯ see a/very/long/path/that/does/not/fit", "  /on/one/line/at/all/whatever/you do", "-"], 1)
+        == .Text("see a/very/long/path/that/does/not/fit/on/one/line/at/all/whatever/you do")
+    assert drt_read(.Pi, ["-", "one", "  two", "", "four", "-"], 4) == .Text("one\n  two\n\nfour")
+    assert drt_read(.Pi, ["-", "日本語日本語日本語日本語日本語日本語日", "本語 ok", "-"], 1) == .Text("日本語日本語日本語日本語日本語日本語日本語 ok")
+}
+
+test "a draft that is not all on screen is not taken for a whole one" {
+    assert drt_read(.Claude, ["-", "❯ [Pasted text #1 +3 lines]", "-"], 1) == .Partial
+    assert drt_read(.Pi, ["-", "look [paste #1 +59 lines]", "-"], 1) == .Partial
+    assert drt_read(.Omp, ["-", "❯ \u{f0c6} #1", "-"], 1) == .Partial
+    assert drt_read(.Claude, ["─── ↑ 30 more ─────────", "  line 31", "  line 32", "-"], 2) == .Partial
+    assert drt_read(.Omp, ["-", "  line 31", "  line 32", "-"], 2) == .Partial
+    assert drt_read(.Claude, ["Pick one", "❯ 1. Yes", "  2. No"], 1) == .Hidden
+    assert drt_read(.Claude, ["-", " Allow this?", "❯ 1. Yes", "-"], 2) == .Hidden
+}
+
+test "drafts are typed and saved without control characters" {
+    assert dr_keys("a\nb\u{1b}\tc\r").into_str_lossy() == "a\nbc"
+    let out = std.bytes.Bytes.new()
+    dr_push_field(mut out, "a\\n\nb\tc")
+    let field = out.into_str_lossy()
+    assert !field.contains("\n") && !field.contains("\t") && dr_parse_field(field) == "a\\n\nbc"
+}

@@ -377,7 +377,7 @@ cp -f "$BIN_STAGE" "$TMP_APP/Contents/MacOS/xeno"
 chmod 0755 "$TMP_APP/Contents/MacOS/xeno"
 
 ICON_BUNDLE="$APP_SRC_DIR/assets/AppIcon.icon"
-ICON_PNG="$ICON_BUNDLE/Assets/guillotine-steel.png"
+ICON_PNG="$ICON_BUNDLE/Assets/alien.png"
 ICON_OK=0
 if [[ -d "$ICON_BUNDLE" ]] && xcrun --find actool >/dev/null 2>&1; then
   ACTOOL_LOG="$TMP_ICON_OUT/actool.log"

@@ -1,0 +1,186 @@
+/// Unsent text in an agent's input box (`namespace bterm`). Agents do not save it, so it is read from
+/// the screen before one sleeps or the app quits, and typed back once the agent runs again.
+namespace bterm
+
+priv const DR_MAX_BYTES: u64 = 16384
+
+/// What the input box of an agent holds.
+@derive(Eq, Show)
+priv enum DrBox {
+    /// No input box on screen, such as while a menu is open.
+    Hidden,
+    /// Attachments, or more lines than the box shows.
+    Partial,
+    /// The whole draft. Empty when nothing was typed.
+    Text(str),
+}
+
+@derive(Eq, Show)
+priv struct DrRow { text: str, width: u64 }
+
+/// Text of a row without dimmed cells: those are placeholders and suggestions.
+priv fn dr_row(t: view vt.Terminal, row: u64) -> DrRow {
+    let out = std.bytes.Bytes.new()
+    let blanks: u64 = 0
+    let width: u64 = 0
+    let cols = t.cols()
+    for col in 0..cols {
+        let cell = t.cell(row, col)
+        if cell.width() is .WideTail | .WideHead { continue }
+        let c: u32 = cell.codepoint()
+        let cluster = if c == 0 { t.grapheme_at(row, col) } else { "" }
+        let style = t.style_at(row, col)
+        // Agents draw their own cursor over the first cell of a suggestion.
+        let hint = style.has_attr(vt.ATTR_DIM)
+            || style.has_attr(vt.ATTR_REVERSE) && col + 1 < cols && t.style_at(row, col + 1).has_attr(vt.ATTR_DIM)
+        // Claude Code writes a no-break space after its prompt.
+        if hint || c == 32 || c == 0xA0 || c == 0 && cluster.is_empty() {
+            blanks += 1
+            continue
+        }
+        for _ in 0..blanks { out.push_byte(32) }
+        width += blanks
+        blanks = 0
+        if c != 0 { let _ = out.push_scalar(c) } else { out.push_str(cluster) }
+        width += if cell.width() is .Wide { 2 } else { 1 }
+    }
+    DrRow { text: out.into_str_lossy(), width }
+}
+
+/// The line above or below an input box. It may carry a label.
+priv fn dr_is_rule(text: str) -> bool {
+    text.starts_with("───") && text.ends_with("─")
+}
+
+priv fn dr_first_word(s: str) -> str {
+    let end: u64 = 0
+    while end < s.len() && s.byte(end) != ' ' { end += 1 }
+    s[0..end].clone()
+}
+
+priv fn dr_last_word(s: str) -> str {
+    let start = s.len()
+    while start > 0 && s.byte(start - 1) != ' ' { start -= 1 }
+    s[start..s.len()].clone()
+}
+
+priv fn dr_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if (s.byte(i) & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+/// Scripts written without spaces wrap between any two characters.
+priv fn dr_ends_wide(s: str) -> bool { s.len() >= 3 && s.byte(s.len() - 3) >= 0xE3 && s.byte(s.len() - 3) < 0xEE }
+
+/// Attachments show as `[Pasted text #1 +3 lines]`, `[Image #1]`, `[paste #1 +59 lines]` or an icon.
+priv fn dr_has_attachment(s: str) -> bool {
+    if s.contains("[Pasted text #") || s.contains("[Image #") || s.contains("[paste #") || s.contains("[image #") { return true }
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c: u32 = d.c
+        if c >= 0xE000 && c <= 0xF8FF || c >= 0xF0000 { return true }
+        i += if d.len > 0 { d.len } else { 1 }
+    }
+    false
+}
+
+/// Reads the input box around the cursor. The box has a rule above and below it. Claude Code and omp
+/// put `❯ ` before the first line and indent the others by two; pi writes from the first column.
+priv fn dr_read(t: view vt.Terminal, agent: SsAgent) -> DrBox {
+    let rows = t.rows()
+    let at = t.cursor().row
+    // While scrolled back, the cursor row is not where the text on screen is.
+    if at >= rows || t.viewport_offset() > 0 { return .Hidden }
+    let top = at
+    while !dr_is_rule(t.row_text(top)) {
+        if top == 0 { return .Hidden }
+        top -= 1
+    }
+    let end = at + 1
+    while end < rows && !dr_is_rule(t.row_text(end)) { end += 1 }
+    if top == at || end >= rows { return .Hidden }
+    for edge in [t.row_text(top), t.row_text(end)] {
+        if edge.contains("↑") || edge.contains("↓") { return .Partial }
+    }
+    // Longest line that still fits when another word follows it.
+    let fit = t.cols().saturating_sub(if agent is .Claude { 4 } else { 2 })
+    let lines: Vec<DrRow> = []
+    for row in top + 1..end {
+        let line = dr_row(t, row)
+        if !(agent is .Pi) {
+            let lead = if row == top + 1 { "❯" } else { "  " }
+            if line.text.is_empty() {
+                if row == top + 1 { return .Hidden }
+            } else if !line.text.starts_with(lead) {
+                return if row == top + 1 && line.text.starts_with("  ") { .Partial } else { .Hidden }
+            } else {
+                let cut = if row == top + 1 && line.text.len() > lead.len() { lead.len() + 1 } else { lead.len() }
+                if cut > lead.len() && line.text.byte(lead.len()) != ' ' { return .Hidden }
+                line = DrRow { text: line.text[cut..line.text.len()].clone(), width: line.width.saturating_sub(2) }
+            }
+        }
+        lines.push(move line)
+    }
+    // omp shows a key hint at the far end of an empty box.
+    if lines.len() == 1 && agent is .Omp && lines[0].text.starts_with("          ") { return .Text("") }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        if dr_has_attachment(lines[i].text) { return .Partial }
+        if i > 0 {
+            let word = dr_first_word(lines[i].text)
+            let last = dr_last_word(lines[i - 1].text)
+            let soft = !word.is_empty() && !last.is_empty() && lines[i - 1].width + 1 + dr_char_count(word) > fit
+            if !soft {
+                out.push_byte(10)
+            } else if dr_char_count(last) + dr_char_count(word) <= fit && !dr_ends_wide(last) {
+                out.push_byte(32)
+            }
+        }
+        out.push_str(lines[i].text)
+    }
+    let text = out.into_str_lossy()
+    if text.len() > DR_MAX_BYTES { return .Partial }
+    if text.trim().is_empty() { .Text("") } else { .Text(text) }
+}
+
+/// Keys that type `text` into an input box. Ctrl+J starts a new line without sending.
+priv fn dr_keys(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 32 && b != 127 || b == 10 { out.push_byte(b) }
+    }
+    out
+}
+
+/// Writes a draft as one field of a line.
+priv fn dr_push_field(mut out: std.bytes.Bytes, text: str) {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 10 {
+            out.push_str("\\n")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b >= 32 && b != 127 {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn dr_parse_field(field: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < field.len() && out.len() < DR_MAX_BYTES {
+        let b = field.byte(i)
+        if b == 92 && i + 1 < field.len() {
+            i += 1
+            out.push_byte(if field.byte(i) == 'n' { 10 } else { field.byte(i) })
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}

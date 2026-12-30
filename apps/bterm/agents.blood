@@ -27,6 +27,8 @@ priv const AG_ENDED_NS: u64 = 500000000
 priv const AG_SHUTDOWN_NS: u64 = 3000000000
 /// How long a tab must stay in front before its agent wakes, and until when a busy shell is retried.
 priv const AG_WAKE_NS: u64 = 400000000
+/// How often unsent text is noted.
+priv const AG_DRAFTS_NS: u64 = 5000000000
 priv const AG_WAKE_GIVE_UP_NS: u64 = 10000000000
 
 /// Title and body that mark a notification as a status report from the hooks below.
@@ -46,23 +48,35 @@ priv enum AgRest {
     Asleep { left: bool, since_ns: u64 },
 }
 
-/// A tab from the last run that has no shell until it is opened.
-priv struct AgDormant {
-    pane: PaneId,
+/// What is saved of a pane for the next run.
+@derive(Eq, Show)
+priv struct AgSavedPane {
     agent: Option<SsAgent>,
     conv_id: str,
     cwd: str,
     title: str,
+    draft: str,
 }
 
-/// One line of the saved tab list.
+/// A pane from the last run that has no shell until its tab is opened.
+priv struct AgDormant { pane: PaneId, saved: AgSavedPane }
+
+/// One step of a split tree, listed from the root with the first side before the second.
+@derive(Copy, Eq, Show)
+priv enum AgCell {
+    Pane,
+    Split { dir: SplitDir, per_mille: u64 },
+}
+
+/// A saved tab. `cells` places `panes`, and `focused` and `zoomed` are indexes into `panes`.
 @derive(Eq, Show)
 priv struct AgSavedTab {
     active: bool,
-    agent: Option<SsAgent>,
-    conv_id: str,
-    cwd: str,
-    title: str,
+    name: str,
+    cells: Vec<AgCell>,
+    focused: u64,
+    zoomed: Option<u64>,
+    panes: Vec<AgSavedPane>,
 }
 
 @derive(Copy, Eq, Show)
@@ -270,47 +284,164 @@ priv fn ag_repo(cwd: str) -> AgRepo needs { std.sys.Fs } {
     AgRepo { name: "", branch: "" }
 }
 
+/// Writes one line per pane. Only the first line of a tab has a layout, such as `0,-,h500,p,p`.
 priv fn ag_render_tab(mut out: std.bytes.Bytes, t: AgSavedTab) {
-    out.push_str(if t.active { "1" } else { "0" })
-    out.push_byte(9)
-    out.push_str(match t.agent { .Some(a) => ss_agent_key(a), .None => "-" })
-    for field in [t.conv_id.clone(), t.cwd.clone(), t.title.clone()] {
+    for i in 0..t.panes.len() {
+        let p = t.panes[i]
+        out.push_str(if t.active { "1" } else { "0" })
         out.push_byte(9)
-        ss_push_line(mut out, field, 4096)
+        out.push_str(match p.agent { .Some(a) => ss_agent_key(a), .None => "-" })
+        for field in [p.conv_id.clone(), p.cwd.clone(), p.title.clone()] {
+            out.push_byte(9)
+            ss_push_line(mut out, field, 4096)
+        }
+        out.push_byte(9)
+        dr_push_field(mut out, p.draft)
+        out.push_byte(9)
+        if i == 0 {
+            let zoomed: str = match t.zoomed { .Some(z) => "${z}", .None => "-" }
+            out.push_str("${t.focused},${zoomed}")
+            for cell in t.cells.view_of() {
+                match cell {
+                    .Pane => out.push_str(",p"),
+                    .Split { dir, per_mille } => out.push_str(",${if dir == .Horizontal { "h" } else { "v" }}${per_mille}"),
+                }
+            }
+        }
+        out.push_byte(9)
+        if i == 0 { ss_push_line(mut out, t.name, 4096) }
+        out.push_byte(10)
     }
-    out.push_byte(10)
+}
+
+/// Whether `cells` is one complete tree with a place for each of `panes` panes.
+priv fn ag_fits(cells: [AgCell], panes: u64) -> bool {
+    let open: u64 = 1
+    let found: u64 = 0
+    for cell in cells {
+        if open == 0 { return false }
+        match cell {
+            .Pane => {
+                open -= 1
+                found += 1
+            }
+            .Split { .. } => { open += 1 }
+        }
+    }
+    open == 0 && found == panes && panes <= LY_MAX_PANES_PER_TAB
 }
 
 priv fn ag_parse_tabs(text: str) -> Vec<AgSavedTab> {
-    let out: Vec<AgSavedTab> = []
+    let found: Vec<AgSavedTab> = []
     for line in text.lines() {
         let f = line.split("\t")
-        if f.len() != 5 || out.len() >= LY_MAX_TABS { continue }
+        // Lists written before splits were saved have five fields and one line per tab.
+        if f.len() != 5 && f.len() != 8 { continue }
         let agent: Option<SsAgent> = if ss_valid_id(f[2]) { ss_parse_agent(f[1]) } else { .None }
-        out.push(AgSavedTab {
-            active: f[0] == "1", agent, conv_id: if agent is .Some(_) { f[2].clone() } else { "" },
-            cwd: f[3].clone(), title: f[4].clone(),
-        })
+        let known = agent is .Some(_)
+        let pane = AgSavedPane {
+            agent, conv_id: if known { f[2].clone() } else { "" }, cwd: f[3].clone(), title: f[4].clone(),
+            draft: if known && f.len() == 8 { dr_parse_field(f[5]) } else { "" },
+        }
+        if f.len() == 8 && f[6].is_empty() && found.len() > 0 {
+            let last = found.len() - 1
+            found[last].panes.push(move pane)
+            continue
+        }
+        let tab = AgSavedTab { active: f[0] == "1", name: if f.len() == 8 { f[7].clone() } else { "" }, cells: [], focused: 0, zoomed: .None, panes: [] }
+        tab.panes.push(move pane)
+        if f.len() == 8 {
+            let i: u64 = 0
+            for part in f[6].split(",") {
+                if i == 0 {
+                    tab.focused = ss_parse_u64(part)
+                } else if i == 1 {
+                    if part != "-" { tab.zoomed = .Some(ss_parse_u64(part)) }
+                } else if part.starts_with("h") || part.starts_with("v") {
+                    let dir: SplitDir = if part.starts_with("h") { .Horizontal } else { .Vertical }
+                    tab.cells.push(AgCell.Split { dir, per_mille: ss_parse_u64(part[1..part.len()]) })
+                } else {
+                    tab.cells.push(AgCell.Pane)
+                }
+                i += 1
+            }
+        }
+        found.push(move tab)
+    }
+    let out: Vec<AgSavedTab> = []
+    for tab in found.view_of() {
+        let n = tab.panes.len()
+        let focused = if tab.focused < n { tab.focused } else { 0 }
+        if ag_fits(tab.cells.view_of(), n) {
+            if out.len() >= LY_MAX_TABS { break }
+            let zoomed: Option<u64> = if tab.zoomed is .Some(z) && z < n && n > 1 { .Some(z) } else { .None }
+            out.push(AgSavedTab { active: tab.active, name: tab.name.clone(), cells: tab.cells.clone(), focused, zoomed, panes: tab.panes.clone() })
+            continue
+        }
+        // Without a usable layout every pane still comes back, as a tab of its own.
+        for i in 0..n {
+            if out.len() >= LY_MAX_TABS { break }
+            out.push(AgSavedTab { active: tab.active && i == focused, name: tab.name.clone(), cells: [AgCell.Pane], focused: 0, zoomed: .None, panes: [tab.panes[i].clone()] })
+        }
     }
     out
+}
+
+/// The split tree of a tab, in the order `ly_tab_panes` lists its panes.
+priv fn ag_cells(tab: LyTab) -> Vec<AgCell> {
+    let out: Vec<AgCell> = []
+    let stack: Vec<u64> = [tab.root]
+    while stack.try_pop() is .Some(i) {
+        if i >= tab.nodes.len() || out.len() >= 2 * LY_MAX_PANES_PER_TAB { continue }
+        match tab.nodes[i] {
+            .Leaf { .. } => out.push(AgCell.Pane),
+            .Split { dir, ratio, first, second, .. } => {
+                out.push(AgCell.Split { dir, per_mille: (ratio * 1000.0 + 0.5).to_u64() })
+                stack.push(second)
+                stack.push(first)
+            }
+        }
+    }
+    out
+}
+
+priv fn ag_save_pane(m: BtWinModel, pane: PaneId) -> AgSavedPane {
+    if ag_find_dormant(m, pane) is .Some(di) { return m.dormant[di].saved.clone() }
+    let cwd = ""
+    if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
+        cwd = m.panes[pi].cwd.clone()
+        if (m.panes[pi].agent is .Some(_)) && !m.panes[pi].conv_id.is_empty() {
+            let title = if m.panes[pi].kept_title.is_empty() { m.panes[pi].title.clone() } else { m.panes[pi].kept_title.clone() }
+            return AgSavedPane {
+                agent: m.panes[pi].agent, conv_id: m.panes[pi].conv_id.clone(), cwd, title: sb_title_state(title).1,
+                draft: if m.panes[pi].draft.is_empty() { m.panes[pi].seen_draft.clone() } else { m.panes[pi].draft.clone() },
+            }
+        }
+    }
+    AgSavedPane { agent: .None, conv_id: "", cwd, title: "", draft: "" }
 }
 
 /// The tabs of `m` as they are saved for the next run.
 priv fn ag_snapshot(m: BtWinModel, mut out: std.bytes.Bytes, mark_active: bool) {
     for i in 0..m.ws.tabs.len() {
-        let pane = m.ws.tabs[i].focused
-        let active = mark_active && i == m.ws.active
-        if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
-            let known = m.panes[pi].agent is .Some(_) && !m.panes[pi].conv_id.is_empty()
-            ag_render_tab(mut out, AgSavedTab {
-                active, agent: if known { m.panes[pi].agent } else { .None },
-                conv_id: if known { m.panes[pi].conv_id.clone() } else { "" },
-                cwd: m.panes[pi].cwd.clone(), title: if known { sb_title_state(bt_tab_label(m, m.ws.tabs[i], i)).1 } else { "" },
-            })
-        } else if ag_find_dormant(m, pane) is .Some(di) {
-            let d = m.dormant[di]
-            ag_render_tab(mut out, AgSavedTab { active, agent: d.agent, conv_id: d.conv_id.clone(), cwd: d.cwd.clone(), title: d.title.clone() })
+        let name: str = match m.ws.tabs[i].title { .Some(t) => t.clone(), .None => "" }
+        let saved = AgSavedTab { active: mark_active && i == m.ws.active, name, cells: ag_cells(m.ws.tabs[i]), focused: 0, zoomed: .None, panes: [] }
+        let ids = ly_tab_panes(m.ws.tabs[i])
+        for k in 0..ids.len() {
+            if ids[k] == m.ws.tabs[i].focused { saved.focused = k }
+            if m.ws.tabs[i].zoomed == .Some(ids[k]) { saved.zoomed = .Some(k) }
+            saved.panes.push(ag_save_pane(m, ids[k]))
         }
+        ag_render_tab(mut out, saved)
+    }
+}
+
+/// Notes what is typed but not sent in every running agent, so quitting or a crash does not lose it.
+priv fn ag_note_drafts(mut m: BtWinModel) {
+    for i in 0..m.panes.len() {
+        if m.panes[i].rest != .Awake || m.panes[i].agent_pid == 0 || m.panes[i].blocked { continue }
+        let .Some(agent) = m.panes[i].agent else { continue }
+        if dr_read(m.panes[i].state.term, agent) is .Text(text) { m.panes[i].seen_draft = text }
     }
 }
 
@@ -438,7 +569,10 @@ priv fn ag_note_title(mut p: BtPaneEntry, was: SbState, state: SbState, now_ns: 
     }
     p.kept_title = ""
     if state == .Working {
-        if was != .Working { p.blocked = false }
+        if was != .Working {
+            p.blocked = false
+            p.seen_draft = ""
+        }
         p.quiet_ns = now_ns
     }
     if was == .None {
@@ -456,6 +590,8 @@ priv fn ag_forget(mut p: BtPaneEntry) {
     p.agent_pid = 0
     p.blocked = false
     p.kept_title = ""
+    p.draft = ""
+    p.seen_draft = ""
 }
 
 /// Finds the agent running in `p` and its current conversation, which `/clear` can change. Forgets
@@ -508,7 +644,7 @@ priv fn ag_open_tab(mut app: BtApp, win_id: u64, cwd: str, command: str, agent: 
 priv fn ag_pane_of_conv(m: BtWinModel, id: str) -> Option<PaneId> {
     if id.is_empty() { return .None }
     for i in 0..m.panes.len() { if m.panes[i].conv_id == id { return .Some(m.panes[i].id) } }
-    for i in 0..m.dormant.len() { if m.dormant[i].conv_id == id { return .Some(m.dormant[i].pane) } }
+    for i in 0..m.dormant.len() { if m.dormant[i].saved.conv_id == id { return .Some(m.dormant[i].pane) } }
     .None
 }
 
@@ -608,7 +744,15 @@ priv fn ag_stop(mut p: BtPaneEntry, home: str, procs: [AgProc], label: str, acti
     if ag_foreground(procs, p.shell_pid) != .Some(p.agent_pid) { return "No resumable agent in this tab" }
     if !ag_is_saved(home, agent, p.conv_id) { return "Nothing to resume yet" }
     if ag_has_shell_child(procs, p.agent_pid) { return "The agent still runs a command" }
+    let draft: str = match dr_read(p.state.term, agent) {
+        .Text(text) => text,
+        .Partial => return "Send or clear your draft first",
+        .Hidden => return "Its input box is not visible",
+    }
     if !ag_signal(p.agent_pid, "-TERM") { return "The agent could not be stopped" }
+    // One that was still waiting to be typed back stays.
+    if p.draft.is_empty() { p.draft = draft }
+    p.seen_draft = ""
     p.kept_title = sb_title_state(label).1
     p.agent_pid = 0
     p.check_ns = 0
@@ -637,23 +781,31 @@ priv fn ag_sleep_tab(mut app: BtApp, win_id: u64, tab: u64, mux: view BtMux, now
     }
 }
 
-/// Resumes the sleeping agent of the active tab. `force` also wakes one put to sleep in place.
+/// Opens the panes of the active tab and resumes its sleeping agents. `force` also wakes those put to
+/// sleep in place.
 priv fn ag_wake_active(mut app: BtApp, win_id: u64, force: bool, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let .Some(pane) = ly_active_pane(app.wins[wi].model.ws) else { return }
+    if ly_is_empty(app.wins[wi].model.ws) { return }
+    for pane in ly_tab_panes(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active]) {
+        ag_wake_pane(mut app, win_id, pane, force, mux, now_ns)
+    }
+}
+
+priv fn ag_wake_pane(mut app: BtApp, win_id: u64, pane: PaneId, force: bool, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let fresh = false
     if ag_find_dormant(app.wins[wi].model, pane) is .Some(di) {
         let .Some(d) = app.wins[wi].model.dormant.try_remove(di) else { return }
         let bounds: ui.Rect = bt_ws_bounds(app.wins[wi].model)
         let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
-        if bt_spawn_pane(mut app, win_id, pane, metrics.grid_for(bounds.w, bounds.h), d.cwd, "", true, mux, now_ns) is .Err(msg) {
+        if bt_spawn_pane(mut app, win_id, pane, metrics.grid_for(bounds.w, bounds.h), ag_existing_dir(d.saved.cwd), "", true, mux, now_ns) is .Err(msg) {
             std.Log.log(.Warn, "bterm", msg, [])
             bt_close_pane_force(mut app, win_id, pane, mux, now_ns)
             bt_set_toast(mut app, win_id, "Failed to start shell", now_ns)
             return
         }
         if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) {
-            ag_lay_down(mut app.wins[wi].model.panes[pi], d.agent, d.conv_id, d.title)
+            ag_lay_down(mut app.wins[wi].model.panes[pi], d.saved)
         }
         fresh = true
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
@@ -681,12 +833,35 @@ priv fn ag_wake_active(mut app: BtApp, win_id: u64, force: bool, mux: view BtMux
 }
 
 /// Marks a pane whose shell just started as the sleeping place of a conversation.
-priv fn ag_lay_down(mut p: BtPaneEntry, agent: Option<SsAgent>, id: str, title: str) {
-    if agent is .None { return }
-    p.agent = agent
-    p.conv_id = id.clone()
-    p.kept_title = title.clone()
+priv fn ag_lay_down(mut p: BtPaneEntry, saved: AgSavedPane) {
+    if saved.agent is .None { return }
+    p.agent = saved.agent
+    p.conv_id = saved.conv_id.clone()
+    p.kept_title = saved.title.clone()
+    p.draft = saved.draft.clone()
     p.rest = .Asleep { left: true, since_ns: 0 }
+}
+
+/// Types a kept draft back once the input box of the resumed agent is there and empty. The box being
+/// there also means that no shell can take the text for a command.
+priv fn ag_return_draft(mut app: BtApp, wi: u64, pi: u64, mux: view BtMux) needs { pty.PtySys, std.os.Libc, std.Log } {
+    if app.wins[wi].model.panes[pi].rest != .Awake || app.wins[wi].model.panes[pi].agent_pid == 0 { return }
+    let .Some(agent) = app.wins[wi].model.panes[pi].agent else { return }
+    let .Text(there) = dr_read(app.wins[wi].model.panes[pi].state.term, agent) else {
+        app.wins[wi].model.panes[pi].box_seen = false
+        return
+    }
+    let draft = app.wins[wi].model.panes[pi].draft.clone()
+    if there != draft {
+        // The box is drawn before the agent reads keys, so it must be there twice.
+        let steady = app.wins[wi].model.panes[pi].box_seen
+        app.wins[wi].model.panes[pi].box_seen = there.is_empty()
+        if !there.is_empty() || !steady { return }
+        bt_send_pty_bytes(mut app, app.wins[wi].model.panes[pi].mux_id, dr_keys(draft), mux)
+    }
+    app.wins[wi].model.panes[pi].box_seen = false
+    app.wins[wi].model.panes[pi].seen_draft = draft
+    app.wins[wi].model.panes[pi].draft = ""
 }
 
 priv fn ag_step_minutes(cur: u64, dir: i32) -> u64 {
@@ -731,6 +906,7 @@ priv fn ag_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowH
                     app.wins[wi].model.dirty = true
                 }
             }
+            if !app.wins[wi].model.panes[pi].draft.is_empty() { ag_return_draft(mut app, wi, pi, mux) }
             let check_ns = app.wins[wi].model.panes[pi].check_ns
             let check = check_ns != 0 && now_ns >= check_ns
             let doze = limit_ns > 0 && !in_front && app.wins[wi].model.panes[pi].rest == .Awake
@@ -763,6 +939,16 @@ priv fn ag_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowH
         let shown_ns = now_ns.saturating_sub(app.wins[wi].seen_tab_ns)
         if shown_ns >= AG_WAKE_NS && shown_ns < AG_WAKE_GIVE_UP_NS { ag_wake_active(mut app, win_id, false, mux, now_ns) }
     }
+    if now_ns.saturating_sub(app.drafts_ns) >= AG_DRAFTS_NS {
+        app.drafts_ns = now_ns
+        for wi in 0..app.wins.len() { ag_note_drafts(mut app.wins[wi].model) }
+    }
+    ag_save_tabs(mut app)
+}
+
+/// Saves the tabs with everything typed so far, just before they close.
+priv fn ag_save_last(mut app: BtApp) needs { std.sys.Fs } {
+    for wi in 0..app.wins.len() { ag_note_drafts(mut app.wins[wi].model) }
     ag_save_tabs(mut app)
 }
 
@@ -810,16 +996,60 @@ priv fn ag_front_tab(tabs: [AgSavedTab]) -> u64 {
     0
 }
 
-/// Rebuilds the saved tabs around the one pane `m` was opened with, which becomes the front tab.
+/// Rebuilds the saved tabs. The one pane `m` was opened with becomes the focused pane of the front tab.
 priv fn ag_restore(mut m: BtWinModel, tabs: [AgSavedTab], front: u64) {
     if tabs.len() == 0 || m.panes.len() == 0 { return }
-    ag_lay_down(mut m.panes[0], tabs[front].agent, tabs[front].conv_id, tabs[front].title)
     for i in 0..tabs.len() {
-        if i == front { continue }
-        let .Some(pane) = ly_new_tab(mut m.ws) else { break }
-        m.dormant.push(AgDormant { pane, agent: tabs[i].agent, conv_id: tabs[i].conv_id.clone(), cwd: tabs[i].cwd.clone(), title: tabs[i].title.clone() })
+        let at: u64 = 0
+        if i != front {
+            if ly_new_tab(mut m.ws) is .None { break }
+            at = m.ws.tabs.len() - 1
+        }
+        let first = m.ws.tabs[at].focused
+        let ids: Vec<PaneId> = []
+        for k in 0..tabs[i].panes.len() {
+            let id = if k == tabs[i].focused { first } else { ly_alloc_pane(mut m.ws) }
+            ids.push(id)
+            if i == front && k == tabs[i].focused {
+                ag_lay_down(mut m.panes[0], tabs[i].panes[k])
+            } else {
+                m.dormant.push(AgDormant { pane: id, saved: tabs[i].panes[k].clone() })
+            }
+        }
+        ag_build_tree(mut m.ws, at, tabs[i].cells.view_of(), ids.view_of())
+        if tabs[i].zoomed is .Some(z) && z < ids.len() { m.ws.tabs[at].zoomed = .Some(ids[z]) }
+        if !tabs[i].name.is_empty() { m.ws.tabs[at].title = .Some(tabs[i].name.clone()) }
     }
     let _ = ly_move_tab(mut m.ws, 0, front)
     let _ = ly_select_tab(mut m.ws, front)
     m.dirty = true
+}
+
+/// Replaces the single pane of a tab with the tree `cells` describes, which must fit `panes`.
+priv fn ag_build_tree(mut ws: LyWorkspace, tab: u64, cells: [AgCell], panes: [PaneId]) {
+    if !ag_fits(cells, panes.len()) { return }
+    let nodes: Vec<LyNode> = []
+    // Splits still missing their second side, innermost last.
+    let open: Vec<u64> = []
+    let next: u64 = 0
+    for cell in cells {
+        let here = nodes.len()
+        match cell {
+            .Split { dir, per_mille } => {
+                nodes.push(LyNode.Split { id: ly_alloc_split(mut ws), dir, ratio: ly_clamp_ratio(per_mille.to_f32() / 1000.0), first: here + 1, second: LY_NO_NODE })
+                open.push(here)
+            }
+            .Pane => {
+                nodes.push(LyNode.Leaf { pane: panes[next] })
+                next += 1
+                if open.try_pop() is .Some(s) {
+                    if nodes[s] is .Split { id, dir, ratio, first, .. } {
+                        nodes[s] = LyNode.Split { id, dir, ratio, first, second: here + 1 }
+                    }
+                }
+            }
+        }
+    }
+    ws.tabs[tab].nodes = move nodes
+    ws.tabs[tab].root = 0
 }

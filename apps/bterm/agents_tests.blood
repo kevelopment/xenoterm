@@ -47,24 +47,76 @@ test "agents are found in PATH and in the usual folders" {
     }
 }
 
+priv fn agt_saved(agent: Option<SsAgent>, id: str, cwd: str, title: str, draft: str) -> AgSavedPane {
+    AgSavedPane { agent, conv_id: id.clone(), cwd: cwd.clone(), title: title.clone(), draft: draft.clone() }
+}
+
+priv fn agt_single(active: bool, pane: AgSavedPane) -> AgSavedTab {
+    AgSavedTab { active, name: "", cells: [AgCell.Pane], focused: 0, zoomed: .None, panes: [pane.clone()] }
+}
+
+test "split panes come back in place, with their agents and drafts" {
+    let m = sbt_model(2)
+    let _ = ly_split(mut m.ws, .Horizontal)
+    let right = ly_split(mut m.ws, .Vertical).unwrap_or(PaneId { raw: 0 })
+    let _ = ly_rename_tab(mut m.ws, 1, .Some("Build"))
+    for pid in ly_tab_panes(m.ws.tabs[1]) {
+        if bt_find_pane_idx(m.panes.view_of(), pid) is .Some(_) { continue }
+        let p = cht_pane(pid)
+        p.cwd = "/pane${ly_pane_raw(pid)}"
+        m.panes.push(move p)
+    }
+    let split = ly_tab_panes(m.ws.tabs[1])
+    if m.ws.tabs[1].nodes[0] is .Split { id, .. } { let _ = ly_resize_split(mut m.ws, id, 0.7) }
+    let _ = ly_focus_pane(mut m.ws, split[1])
+    m.ws.tabs[1].zoomed = .Some(split[1])
+    let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), right) else { assert false; return }
+    m.panes[pi].agent = .Some(.Omp)
+    m.panes[pi].conv_id = "o1"
+    m.panes[pi].seen_draft = "half a thought"
+    let out = std.bytes.Bytes.new()
+    ag_snapshot(m, mut out, true)
+    let text = out.into_str_lossy()
+    let tabs = ag_parse_tabs(text)
+    assert tabs.len() == 2 && tabs[1].name == "Build" && tabs[1].focused == 1 && tabs[1].zoomed == .Some(1)
+    assert tabs[1].cells == [AgCell.Split { dir: .Horizontal, per_mille: 700 }, .Pane, .Split { dir: .Vertical, per_mille: 500 }, .Pane, .Pane]
+    assert tabs[1].panes[2].draft == "half a thought"
+
+    let fresh = sbt_model(1)
+    ag_restore(mut fresh, tabs.view_of(), 1)
+    // One pane has its shell already, the other three wait.
+    assert fresh.ws.tabs.len() == 2 && fresh.ws.active == 1 && fresh.dormant.len() == 3
+    assert fresh.ws.tabs[1].focused == fresh.panes[0].id && ly_pane_count(fresh.ws.tabs[1]) == 3
+    assert ag_cells(fresh.ws.tabs[1]) == tabs[1].cells
+    fresh.panes[0].cwd = tabs[1].panes[1].cwd.clone()
+    let again = std.bytes.Bytes.new()
+    ag_snapshot(fresh, mut again, true)
+    assert again.into_str_lossy() == text
+
+    // A damaged layout keeps the panes as single tabs.
+    let loose = ag_parse_tabs("1\t-\t\t/a\t\t\t1,-,h500,p\t\n1\t-\t\t/b\t\t\t\t\n")
+    assert loose.len() == 2 && !loose[0].active && loose[1].active && loose[1].panes[0].cwd == "/b"
+}
+
 test "the tab list survives a round trip and rejects unsafe ids" {
     let m = sbt_model(3)
     m.panes[0].agent = .Some(.Claude)
     m.panes[0].conv_id = "id-1"
     m.panes[0].cwd = "/a b"
+    m.panes[0].draft = "two\nlines \\n"
     m.panes[1].cwd = "/plain"
     let gone = m.panes[2].id
     let _ = m.panes.try_remove(2)
-    m.dormant.push(AgDormant { pane: gone, agent: .Some(.Pi), conv_id: "p1", cwd: "/p", title: "Later" })
+    m.dormant.push(AgDormant { pane: gone, saved: agt_saved(.Some(.Pi), "p1", "/p", "Later", "") })
     let out = std.bytes.Bytes.new()
     ag_snapshot(m, mut out, true)
     let tabs = ag_parse_tabs(out.into_str_lossy())
     assert tabs.len() == 3 && ag_front_tab(tabs.view_of()) == 2
-    assert tabs[0] == AgSavedTab { active: false, agent: .Some(.Claude), conv_id: "id-1", cwd: "/a b", title: "Task 0" }
-    assert tabs[1].agent is .None && tabs[1].cwd == "/plain"
-    assert tabs[2] == AgSavedTab { active: true, agent: .Some(.Pi), conv_id: "p1", cwd: "/p", title: "Later" }
+    assert tabs[0] == agt_single(false, agt_saved(.Some(.Claude), "id-1", "/a b", "Task 0", "two\nlines \\n"))
+    assert tabs[1].panes[0].agent is .None && tabs[1].panes[0].cwd == "/plain"
+    assert tabs[2] == agt_single(true, agt_saved(.Some(.Pi), "p1", "/p", "Later", ""))
     let bad = ag_parse_tabs("1\tclaude\t$(x)\t/a\tT\nshort\n")
-    assert bad.len() == 1 && bad[0].agent is .None && bad[0].conv_id == ""
+    assert bad.len() == 1 && bad[0].panes[0].agent is .None && bad[0].panes[0].conv_id == ""
 
     let fresh = sbt_model(1)
     ag_restore(mut fresh, tabs.view_of(), 2)
@@ -101,7 +153,7 @@ test "a question shows as waiting until it is answered or the agent works again"
 
 test "a sleeping tab keeps its title, ignores shutdown titles and forgets an agent that ended" {
     let m = sbt_model(1)
-    ag_lay_down(mut m.panes[0], .Some(.Claude), "id-1", "Fix login")
+    ag_lay_down(mut m.panes[0], agt_saved(.Some(.Claude), "id-1", "/x", "Fix login", ""))
     m.panes[0].rest = .Asleep { left: false, since_ns: 1000000000 }
     m.panes[0].title = "~/x"
     assert sb_tab_state(m, 0) == .Asleep && bt_tab_label(m, m.ws.tabs[0], 0) == "Fix login"

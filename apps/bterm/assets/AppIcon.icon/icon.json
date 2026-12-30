@@ -12,14 +12,14 @@
   },
   "groups": [
     {
-      "name": "Guillotine Steel",
+      "name": "Alien",
       "layers": [
         {
           "glass": false,
-          "image-name": "guillotine-steel.png",
+          "image-name": "alien.png",
           "name": "Xenoterm",
           "position": {
-            "scale": 1.2427,
+            "scale": 1.0,
             "translation-in-points": [0, 0]
           }
         }

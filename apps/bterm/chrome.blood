@@ -251,6 +251,10 @@ priv struct BtPaneEntry {
     priv rest: AgRest = .Awake,
     /// Title shown while the agent sleeps or starts again.
     priv kept_title: str = "",
+    /// Unsent text to type back once the agent runs again, and what its input box held last.
+    priv draft: str = "",
+    priv seen_draft: str = "",
+    priv box_seen: bool = false,
     priv repo: AgRepo = AgRepo { name: "", branch: "" },
     priv repo_stale: bool = true,
     priv progress: Option<PaneProgress> = .None,
@@ -527,7 +531,7 @@ priv fn bt_tab_label(m: BtWinModel, tab: LyTab, idx: u64) -> str {
         if !custom.is_empty() { return ch_truncate_utf8(custom, CH_TAB_LABEL_CHARS) }
     }
     if ag_find_dormant(m, tab.focused) is .Some(di) {
-        let title = ch_sanitize_title(if m.dormant[di].title.is_empty() { bt_short_cwd(m.dormant[di].cwd, m.home) } else { m.dormant[di].title })
+        let title = ch_sanitize_title(if m.dormant[di].saved.title.is_empty() { bt_short_cwd(m.dormant[di].saved.cwd, m.home) } else { m.dormant[di].saved.title })
         if !title.is_empty() { return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS) }
     }
     if bt_find_pane_idx(m.panes.view_of(), tab.focused) is .Some(pi) {
