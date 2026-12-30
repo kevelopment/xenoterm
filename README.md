@@ -5,11 +5,15 @@
 A light terminal for working with coding agents: vertical tabs with agent status and notifications, a launcher for
 agents, worktrees and past conversations, and idle agents that sleep until you return. The command is `xeno`.
 
-![A Xenoterm window with a glass sidebar. Its tabs show agents that are working, idle, asleep or waiting for an answer, beside a coding session in split panes.](docs/screenshots/hero.webp)
+![Three layered Xenoterm windows: a coding session with the glass sidebar, the launcher, and the Appearance settings.](docs/screenshots/splash.webp)
 
 Xenoterm is a fork of bterm, the terminal in [Blood](https://github.com/anomalyco/blood). It is experimental.
 
 ## Screenshots
+
+The sidebar shows which agents are working, idle, asleep or waiting for you:
+
+![A Xenoterm window with a glass sidebar. Its tabs show agents that are working, idle, asleep or waiting for an answer, beside a coding session in split panes.](docs/screenshots/hero.webp)
 
 `Cmd+K` starts an agent, opens a worktree, resumes a past conversation or switches tabs:
 
