@@ -304,6 +304,12 @@ priv struct BtWinModel {
     priv sb_stamp: i64 = 0,
     priv sb_indexing: bool = false,
     priv sb_now_s: u64 = 0,
+    /// How far the search is open, from 0 for its icon to 1 for the field, and what moves it there.
+    priv search_open: f32 = 0.0,
+    priv search_track: ui.motion.Track = ui.motion.Track.rest(0.0),
+    /// Text in the field, kept while it closes.
+    priv search_typed: str = "",
+    priv reduce_motion: bool = false,
 }
 
 /// Compact theme snapshot carried across chrome draw helpers.
@@ -381,8 +387,10 @@ priv fn bt_win_titlebar_hit_rects(m: BtWinModel, scene: ui.Scene<BtMsg>) -> (f32
             if scene.rect_of(bar_id.child("bt_bar_actions")) is .Some(r) {
                 ch_push_hit_rect(mut rects, r)
             }
-            if scene.rect_of(root.child("bt_sidebar").child("body").child("strip").child("search")) is .Some(r) {
-                ch_push_hit_rect(mut rects, r)
+            for key in ["search", "search_close"] {
+                if scene.rect_of(root.child("bt_sidebar").child("body").child("strip").child(key)) is .Some(r) {
+                    ch_push_hit_rect(mut rects, r)
+                }
             }
             (bar_h, move rects)
         }
@@ -3650,7 +3658,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
             }
         }
         // Beside the bar as well, so its edge runs the full height of the window.
-        if side_w > 0.0 { bt_draw_sidebar(m, pal, side_w, bar_h, mut v) }
+        if side_w > 0.0 { bt_draw_sidebar(m, pal, side_w, mut v) }
         bt_draw_toasts(m, pal, bar_h, mut v)
         match m.overlay {
             .None | .Search { .. } => {}

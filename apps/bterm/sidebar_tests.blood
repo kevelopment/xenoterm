@@ -222,76 +222,129 @@ priv fn sbt_search_rects(m: BtWinModel) -> (Option<ui.Rect>, Option<ui.Rect>) {
     (scene.rect_of(body.child("strip").child("search")), scene.rect_of(body.child("search_slot").child("search")))
 }
 
-test "the search field sits beside the window buttons and leaves its row to the list" {
+/// Opens or closes the search and lets it settle.
+priv fn sbt_settle(mut m: BtWinModel, move overlay: BtOverlay) {
+    m.overlay = move overlay
+    let _ = sb_animate_search(mut m, 1000000000)
+    let _ = sb_animate_search(mut m, 2000000000)
+}
+
+test "the search rests as an icon and grows leftward beside the window buttons" {
     let m = sbt_model(30)
     m.top_inset = BT_TABBAR_H_PT
     for w in [240.0f32, 480.0] {
         m.sidebar_w = w
+        sbt_settle(mut m, .None)
+        let right = w - SB_PAD_PT - HAIRLINE_PT
+        let (icon, _) = sbt_search_rects(m)
+        let .Some(i) = icon else { assert false; return }
+        assert i.w == SB_FIELD_PT && i.right() == right
+        // Centred with the window buttons.
+        assert i.y + i.h * 0.5 == BT_TABBAR_H_PT * 0.5
+        let closed = sb_fit(m)
+        assert closed == ((m.win_h - BT_TABBAR_H_PT - SB_PAD_PT) / SB_ROW_PT).to_u64()
+        m.search_open = 0.5
+        let (half, _) = sbt_search_rects(m)
+        let .Some(h) = half else { assert false; return }
+        assert h.w > i.w && h.right() == right
+        sbt_settle(mut m, .Search { query: "", selected: 0 })
         let (strip, row) = sbt_search_rects(m)
         let .Some(field) = strip else { assert false; return }
-        assert row is .None
-        assert field.x == TRAFFIC_LIGHT_PADDING_PT && field.right() == w - SB_PAD_PT - HAIRLINE_PT
-        // Centred with the window buttons.
-        assert field.y + field.h * 0.5 == BT_TABBAR_H_PT * 0.5
+        assert row is .None && field.right() == right
+        assert (field.x - TRAFFIC_LIGHT_PADDING_PT).abs() <= HAIRLINE_PT
+        assert sb_fit(m) == closed
     }
-    let closed = sb_fit(m)
-    assert closed == ((m.win_h - BT_TABBAR_H_PT - SB_PAD_PT) / SB_ROW_PT).to_u64()
-    m.overlay = .Search { query: "", selected: 0 }
-    assert sb_fit(m) == closed
 }
 
-test "a narrow sidebar opens the search from a button into a row of its own" {
+test "the search animation starts at once, turns around without a jump and comes to rest" {
+    let ms: u64 = 1000000
+    let t0: u64 = 1000 * ms
+    let m = sbt_model(2)
+    assert !sb_animate_search(mut m, t0)
+    m.overlay = .Search { query: "ab", selected: 0 }
+    let _ = sb_animate_search(mut m, t0)
+    assert m.search_open == 0.0 && m.search_track.target() == 1.0
+    assert sb_animate_search(mut m, t0 + 80 * ms)
+    let mid = m.search_open
+    assert mid > 0.4 && mid < 0.95
+    m.overlay = .None
+    let _ = sb_animate_search(mut m, t0 + 80 * ms)
+    assert (m.search_open - mid).abs() < 0.001 && m.search_typed == "ab"
+    let _ = sb_animate_search(mut m, t0 + 400 * ms)
+    assert m.search_open == 0.0 && !sb_animate_search(mut m, t0 + 500 * ms)
+    m.overlay = .Search { query: "", selected: 0 }
+    let _ = sb_animate_search(mut m, t0 + 600 * ms)
+    let _ = sb_animate_search(mut m, t0 + 900 * ms)
+    assert m.search_open == 1.0
+    // Reduce Motion lands on the first frame.
+    m.reduce_motion = true
+    m.overlay = .None
+    assert sb_animate_search(mut m, t0 + 1000 * ms) && m.search_open == 0.0
+}
+
+test "a narrow sidebar opens the search into a row of its own" {
     let m = sbt_model(30)
     m.top_inset = BT_TABBAR_H_PT
     m.sidebar_w = SB_MIN_W_PT
-    let (button, none) = sbt_search_rects(m)
-    let .Some(b) = button else { assert false; return }
-    assert none is .None && b.w == SB_FIELD_PT && b.x >= TRAFFIC_LIGHT_PADDING_PT && b.right() == SB_MIN_W_PT - SB_PAD_PT - HAIRLINE_PT
+    let (icon, none) = sbt_search_rects(m)
+    let .Some(i) = icon else { assert false; return }
+    assert none is .None && i.w == SB_FIELD_PT && i.x >= TRAFFIC_LIGHT_PADDING_PT
     sb_follow_active(mut m)
     sb_scroll(mut m, -1000)
     let closed = sb_fit(m)
-    m.overlay = .Search { query: "task", selected: 0 }
+    sbt_settle(mut m, .Search { query: "task", selected: 0 })
     let (_, row) = sbt_search_rects(m)
     let .Some(field) = row else { assert false; return }
-    assert field.y > BT_TABBAR_H_PT && field.w == SB_MIN_W_PT - 2.0 * SB_PAD_PT - HAIRLINE_PT
+    assert field.y > BT_TABBAR_H_PT && field.w == SB_MIN_W_PT - 2.0 * SB_PAD_PT
     assert sb_fit(m) < closed
-    // Closing the search finds the list where it was left.
-    sb_follow_active(mut m)
+    // The rows start where the search row ends all the way, and the list stays where it was left.
+    let body = ui.key("bt_root").child("bt_sidebar").child("body")
     m.overlay = .None
-    sb_follow_active(mut m)
-    assert m.sb_top == 0
+    for open in [1.0f32, 0.6, 0.2, 0.0] {
+        m.search_open = open
+        sb_follow_active(mut m)
+        assert m.sb_top == 0
+        let (scene, _) = open_scene(m, 1024, .Dark)
+        defer scene.close()
+        let .Some(rows) = scene.rect_of(body.child("rows")) else { assert false; return }
+        assert (rows.y - BT_TABBAR_H_PT - SB_SEARCH_PT * open).abs() < 0.01
+        assert rows.y + sb_fit(m).to_f32() * SB_ROW_PT <= m.win_h
+    }
 }
 
-test "without window buttons the search takes the whole strip, or its own row when there is none" {
+test "the search has a strip of its own without a top bar and is cut out of the Windows drag area" {
     let m = sbt_model(2)
     m.platform = .Other
     m.top_inset = 0.0
-    m.sidebar_w = SB_MIN_W_PT
-    let (strip, _) = sbt_search_rects(m)
-    let .Some(field) = strip else { assert false; return }
-    assert field.x == SB_PAD_PT && field.right() == SB_MIN_W_PT - SB_PAD_PT - HAIRLINE_PT
-    // Windows drags the window by the bar, so the field has to be cut out of it.
     m.caption_right_inset = BT_WIN_CAPTION_W_PT
-    let (scene, _) = open_scene(m, 1024, .Dark)
-    defer scene.close()
-    let (_, rects) = bt_win_titlebar_hit_rects(m, scene)
-    assert rects.len() >= 4 && rects[rects.len() - 4] == SB_PAD_PT && rects[rects.len() - 2] == field.w
+    for open in [0.0f32, 0.5, 1.0] {
+        m.search_open = open
+        let (scene, _) = open_scene(m, 1024, .Dark)
+        defer scene.close()
+        let .Some(field) = scene.rect_of(ui.key("bt_root").child("bt_sidebar").child("body").child("strip").child("search")) else { assert false; return }
+        let (_, rects) = bt_win_titlebar_hit_rects(m, scene)
+        assert rects.len() >= 4 && rects[rects.len() - 4] == field.x && rects[rects.len() - 2] == field.w
+    }
     let single = sbt_model(1)
     single.top_inset = 0.0
-    let (no_strip, row) = sbt_search_rects(single)
-    let .Some(slot) = row else { assert false; return }
-    assert no_strip is .None && slot.y == (SB_SEARCH_PT - SB_FIELD_PT) * 0.5
+    assert bt_chrome_bar_height(single) == 0.0
+    let (icon, row) = sbt_search_rects(single)
+    let .Some(i) = icon else { assert false; return }
+    assert row is .None && i.y == (SB_SEARCH_PT - SB_FIELD_PT) * 0.5
 }
 
-test "typed text keeps its end and the caret inside the field" {
+test "typed text keeps its end and the caret clear of the close button" {
     let m = sbt_model(2)
     m.top_inset = BT_TABBAR_H_PT
-    m.overlay = .Search { query: "WWWW MMMM a long query that never fits", selected: 0 }
+    sbt_settle(mut m, .Search { query: "WWWW MMMM a long query that never fits", selected: 0 })
     let (scene, _) = open_scene(m, 1024, .Dark)
     defer scene.close()
     let search = ui.key("bt_root").child("bt_sidebar").child("body").child("strip").child("search")
-    let .Some(field) = scene.rect_of(search) else { assert false; return }
-    let .Some(caret) = scene.rect_of(search.child("caret")) else { assert false; return }
-    assert caret.right() <= field.right() - 7.9
-    assert caret.x > field.x + field.w * 0.6
+    let .Some(text) = scene.rect_of(search.child("text")) else { assert false; return }
+    let .Some(caret) = scene.rect_of(search.child("text").child("caret")) else { assert false; return }
+    let .Some(close) = scene.rect_of(search.child("search_close")) else { assert false; return }
+    assert caret.right() <= text.right() + 0.01 && close.x >= text.right()
+    assert caret.x > text.x + text.w * 0.6
+    let (nodes, bytes) = cht_pack_a11y(m)
+    assert cht_count_unlabeled_buttons(nodes.view_of()) == 0
 }

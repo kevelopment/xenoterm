@@ -3,10 +3,10 @@
 namespace bterm
 
 priv const SB_ROW_PT: f32 = 44.0
-/// Height of the search row, drawn only when the field does not fit into the top strip.
+/// Height of the search row below the strip, and of the strip itself where there is no top bar.
 priv const SB_SEARCH_PT: f32 = 44.0
 priv const SB_FIELD_PT: f32 = 28.0
-/// Narrowest field worth showing. Less room collapses it to a button.
+/// Narrowest field worth opening in the strip. With less room it opens in a row below.
 priv const SB_FIELD_MIN_PT: f32 = 100.0
 priv const SB_PAD_PT: f32 = 8.0
 /// How much of the terminal's background tints the glass. Lower shows more of the desktop.
@@ -57,34 +57,50 @@ priv fn sb_on_grip(m: BtWinModel, x: f32, y: f32) -> bool {
     w > 0.0 && y >= bt_chrome_bar_height(m) && x >= w - SB_GRIP_PT && x < w + SB_GRIP_PT
 }
 
-/// Where the search field is: beside the window buttons, behind a button there, or in its own row.
-@derive(Copy, Eq, Show)
-priv enum SbSearchAt { Strip, Button, Row }
-
 /// Where the strip above the list is free, right of the macOS window buttons. They return over the
-/// same spot in full screen, so the field keeps clear of them there too.
+/// same spot in full screen, so the search keeps clear of them there too.
 priv fn sb_strip_left(m: BtWinModel) -> f32 {
     if m.top_inset > 0.0 && !ch_has_right_caption(m) { TRAFFIC_LIGHT_PADDING_PT } else { SB_PAD_PT }
 }
 
-priv fn sb_search_at(m: BtWinModel) -> SbSearchAt {
-    if bt_chrome_bar_height(m) <= 0.0 { return .Row }
-    if bt_sidebar_w(m) - sb_strip_left(m) - SB_PAD_PT >= SB_FIELD_MIN_PT { .Strip } else { .Button }
+/// Height of the strip that holds the search: beside the top bar, or its own where there is no bar.
+priv fn sb_strip_h(m: BtWinModel) -> f32 {
+    let bar_h = bt_chrome_bar_height(m)
+    if bar_h > 0.0 { bar_h } else { SB_SEARCH_PT }
 }
 
-/// Height the search takes from the list. Behind the button the field only has a row while it is open.
+/// Width the open field has in the strip, 0 when it opens in a row below instead.
+priv fn sb_strip_field_w(m: BtWinModel) -> f32 {
+    let room = bt_sidebar_w(m) - sb_strip_left(m) - SB_PAD_PT
+    if room >= SB_FIELD_MIN_PT { room } else { 0.0 }
+}
+
+/// Height the search row takes from the list right now.
 priv fn sb_search_h(m: BtWinModel) -> f32 {
-    match sb_search_at(m) {
-        .Strip => 0.0,
-        .Button => if m.overlay is .Search { .. } { SB_SEARCH_PT } else { 0.0 },
-        .Row => SB_SEARCH_PT,
-    }
+    if sb_strip_field_w(m) > 0.0 { 0.0 } else { SB_SEARCH_PT * m.search_open }
 }
 
-/// Rows that fit below the search field, never less than one.
-priv fn sb_fit(m: BtWinModel) -> u64 {
+/// Moves the search toward open or closed. Returns whether it has to be drawn again.
+priv fn sb_animate_search(mut m: BtWinModel, now_ns: u64) -> bool {
+    let target: f32 = if m.overlay is .Search { .. } { 1.0 } else { 0.0 }
+    if m.overlay is .Search { query, .. } { m.search_typed = query.clone() }
+    if m.search_track.target() != target {
+        let spring = if target > 0.0 { motion.SWIFT.enter } else { motion.SWIFT.exit }
+        m.search_track.retarget(target, if m.reduce_motion { .Snap } else { .Spring(spring) }, now_ns, 0.005)
+    }
+    let open = ch_clamp_f32(m.search_track.sample(now_ns).x, 0.0, 1.0)
+    if open == m.search_open { return false }
+    m.search_open = open
+    true
+}
+
+/// Rows that fit on screen right now, never less than one.
+priv fn sb_fit(m: BtWinModel) -> u64 { sb_fit_below(m, sb_search_h(m)) }
+
+/// Rows that fit when the search row takes `search_h`.
+priv fn sb_fit_below(m: BtWinModel, search_h: f32) -> u64 {
     let waiting = if sb_waiting(m) > 0 { SB_WAITING_PT } else { 0.0 }
-    let room = m.win_h - bt_chrome_bar_height(m) - sb_search_h(m) - SB_PAD_PT - waiting
+    let room = m.win_h - sb_strip_h(m) - search_h - SB_PAD_PT - waiting
     if !std.f32.is_finite(room) || room < SB_ROW_PT { return 1 }
     (room / SB_ROW_PT).to_u64()
 }
@@ -199,10 +215,9 @@ priv fn sb_refresh_hits(mut m: BtWinModel, query: str) {
 /// Keeps the active tab in view after it changes and the scroll position inside the list.
 priv fn sb_follow_active(mut m: BtWinModel) {
     let count = m.ws.tabs.len()
-    // Results cover the tabs, and an open search row must not move the list under them.
-    if count == 0 || m.ws.active >= count || m.overlay is .Search { .. } { return }
+    if count == 0 || m.ws.active >= count { return }
     let id = ly_tab_raw(m.ws.tabs[m.ws.active].id)
-    let fit = sb_fit(m)
+    let fit = sb_fit_below(m, 0.0)
     if m.sb_seen != .Some((id, count, fit)) {
         m.sb_seen = .Some((id, count, fit))
         m.sb_top = sb_window_start(count, fit, m.sb_top, m.ws.active)
@@ -212,7 +227,7 @@ priv fn sb_follow_active(mut m: BtWinModel) {
 /// Moves the tab list by whole rows.
 priv fn sb_scroll(mut m: BtWinModel, rows: i64) {
     let count = m.ws.tabs.len()
-    let fit = sb_fit(m)
+    let fit = sb_fit_below(m, 0.0)
     let max = if count > fit { count - fit } else { 0 }
     let next = m.sb_top.to_i64() + rows
     m.sb_top = if next < 0 { 0 } else if next.to_u64() > max { max } else { next.to_u64() }
@@ -432,46 +447,54 @@ priv fn sb_fit_text(mut v: ui.View<BtMsg>, text: str, font: ui.Font, room: f32) 
     }
 }
 
-/// The search field, `width` points wide.
-priv fn sb_draw_field(mut v: ui.View<BtMsg>, look: SbLook, query: Option<str>, width: f32) {
+/// The search at any point between its icon (`open` 0) and the field (`open` 1). It is `width` points wide now and
+/// `full` once open. The text is laid out for `full`, so it stays put while the field grows over it.
+priv fn sb_draw_field(m: BtWinModel, look: SbLook, open: f32, width: f32, full: f32, closable: bool, mut v: ui.View<BtMsg>) {
+    let active = m.overlay is .Search { .. }
+    let edge = if active { look.accent.with_alpha(0.7 * open) } else { sb_veil(look, 0.10 * open) }
     v.row("search", ui.Box {
-        w: .Fill, h: .Fixed { pt: SB_FIELD_PT }, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0),
+        w: .Fixed { pt: width }, h: .Fixed { pt: SB_FIELD_PT }, align: .Center, gap: 6.0,
+        pad: ui.Insets { left: 7.0, top: 0.0, right: if closable { 4.0 } else { 7.0 }, bottom: 0.0 },
         style: v.style(ui.Style {
-            bg: .Some(sb_veil(look, 0.06)), corners: .Squircle, radius: 8.0, clip_children: true,
-            border: .Some(if query is .Some(_) { look.accent.with_alpha(0.7) } else { sb_veil(look, 0.10) }), border_w: HAIRLINE_PT,
+            bg: .Some(sb_veil(look, 0.06 * open)), hover_bg: .Some(sb_veil(look, 0.08)), pressed_bg: .Some(sb_veil(look, 0.14)),
+            corners: .Squircle, radius: 8.0, clip_children: true, border: .Some(edge), border_w: HAIRLINE_PT,
         }),
     }) { mut v =>
         v.on_click(BtMsg.OpenSearch)
         v.describe_label("Search Conversations")
-        ch_symbol(mut v, "magnifyingglass", 14.0, 11.5, look.quiet)
-        let typed: str = match query { .Some(q) => q.clone(), .None => "" }
-        if !typed.is_empty() {
-            // The rest of the width goes to the padding, the glass, two gaps and the caret.
-            let shown = sb_fit_text(mut v, typed, ui.Font.sized(12.5, ui.FACE_REGULAR), width - 44.0)
-            v.text("query", shown, ch_text_style(mut v, look.title, 12.5, ui.FACE_REGULAR))
-        }
-        if query is .Some(_) {
-            v.rect("caret", ui.Box {
-                w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 14.0 },
-                style: v.style(ui.Style { bg: .Some(look.accent), corners: .Capsule }),
-            })
-            v.decorative()
-        }
-        if typed.is_empty() {
-            v.text("placeholder", if width < 180.0 { "Search" } else { "Search conversations" }, ch_text_style(mut v, look.quiet, 12.5, ui.FACE_REGULAR))
+        ch_symbol(mut v, "magnifyingglass", 14.0, 12.0, look.quiet)
+        if open > 0.0 {
+            // Between the padding, both icons and the gaps.
+            let text_w = full - if closable { 57.5 } else { 34.5 }
+            v.row("text", ui.Box { w: .Fixed { pt: text_w }, h: .Fill, align: .Center, gap: 2.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                if !m.search_typed.is_empty() {
+                    let shown = sb_fit_text(mut v, m.search_typed, ui.Font.sized(12.5, ui.FACE_REGULAR), text_w - 3.5)
+                    v.text("query", shown, ch_text_style(mut v, look.title.with_alpha(open), 12.5, ui.FACE_REGULAR))
+                }
+                if active {
+                    v.rect("caret", ui.Box {
+                        w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 14.0 },
+                        style: v.style(ui.Style { bg: .Some(look.accent.with_alpha(open)), corners: .Capsule }),
+                    })
+                    v.decorative()
+                }
+                if m.search_typed.is_empty() {
+                    v.text("placeholder", "Search", ch_text_style(mut v, look.quiet.with_alpha(open), 12.5, ui.FACE_REGULAR))
+                }
+            }
+            if closable && active { sb_draw_search_close(mut v, look, 20.0, std.f32.max(0.0, 2.0 * open - 1.0)) }
         }
     }
 }
 
-/// Stands in for the field where the strip is too narrow. Closes the search while it is open.
-priv fn sb_draw_search_button(mut v: ui.View<BtMsg>, look: SbLook, open: bool) {
-    v.row("search", ui.Box {
-        w: .Fixed { pt: SB_FIELD_PT }, h: .Fixed { pt: SB_FIELD_PT }, align: .Center, justify: .Center,
-        style: v.style(ui.Style { corners: .Squircle, radius: 8.0, ..sb_row_fills(look, open) }),
+priv fn sb_draw_search_close(mut v: ui.View<BtMsg>, look: SbLook, size: f32, alpha: f32) {
+    v.row("search_close", ui.Box {
+        w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center,
+        style: v.style(ui.Style { corners: .Squircle, radius: 6.0, ..sb_row_fills(look, false) }),
     }) { mut v =>
-        v.on_click(if open { BtMsg.CloseOverlay } else { BtMsg.OpenSearch })
-        v.describe_label(if open { "Close Search" } else { "Search Conversations" })
-        ch_symbol(mut v, if open { "xmark" } else { "magnifyingglass" }, 16.0, if open { 10.5 } else { 12.5 }, look.quiet)
+        v.on_click(BtMsg.CloseOverlay)
+        v.describe_label("Close Search")
+        ch_symbol(mut v, "xmark", 14.0, 9.5, look.quiet.with_alpha(alpha))
     }
 }
 
@@ -496,8 +519,8 @@ priv fn sb_draw_waiting(m: BtWinModel, look: SbLook, n: u64, mut v: ui.View<BtMs
     }
 }
 
-/// Draws the sidebar over the full window height. The window buttons share the `top` strip with the search.
-priv fn bt_draw_sidebar(m: BtWinModel, pal: ChPalette, width: f32, top: f32, mut v: ui.View<BtMsg>) {
+/// Draws the sidebar over the full window height. The window buttons share its top strip with the search.
+priv fn bt_draw_sidebar(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<BtMsg>) {
     let look = sb_look(m, pal)
     let search: Option<(str, u64)> = match m.overlay {
         .Search { query, selected } => .Some((query.clone(), selected)),
@@ -505,21 +528,24 @@ priv fn bt_draw_sidebar(m: BtWinModel, pal: ChPalette, width: f32, top: f32, mut
     }
     v.row("bt_sidebar", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: v.style(ui.Style { bg: .Some(look.ground), clip_children: true }) }) { mut v =>
         v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            let query: Option<str> = match search { .Some((q, _)) => .Some(q.clone()), .None => .None }
-            let at = sb_search_at(m)
-            if top > 0.0 {
-                let left = sb_strip_left(m)
-                v.row("strip", ui.Box { w: .Fill, h: .Fixed { pt: top }, align: .Center, justify: .End, pad: ui.Insets { left, top: 0.0, right: SB_PAD_PT, bottom: 0.0 } }) { mut v =>
-                    if at == .Strip {
-                        sb_draw_field(mut v, look, query, width - left - SB_PAD_PT)
-                    } else {
-                        sb_draw_search_button(mut v, look, query is .Some(_))
-                    }
+            let full = sb_strip_field_w(m)
+            let left = sb_strip_left(m)
+            v.row("strip", ui.Box { w: .Fill, h: .Fixed { pt: sb_strip_h(m) }, align: .Center, justify: .End, pad: ui.Insets { left, top: 0.0, right: SB_PAD_PT, bottom: 0.0 } }) { mut v =>
+                if full > 0.0 {
+                    // Fixed on the right, so it grows leftward out of the icon.
+                    sb_draw_field(m, look, m.search_open, SB_FIELD_PT + (full - SB_FIELD_PT) * m.search_open, full, true, mut v)
+                } else if search is .Some(_) {
+                    sb_draw_search_close(mut v, look, SB_FIELD_PT, 1.0)
+                } else {
+                    sb_draw_field(m, look, 0.0, SB_FIELD_PT, SB_FIELD_PT, false, mut v)
                 }
             }
-            if sb_search_h(m) > 0.0 {
-                v.row("search_slot", ui.Box { w: .Fill, h: .Fixed { pt: SB_SEARCH_PT }, align: .Center, pad: ui.Insets.xy(SB_PAD_PT, 0.0) }) { mut v =>
-                    sb_draw_field(mut v, look, query, width - 2.0 * SB_PAD_PT)
+            let row_h = sb_search_h(m)
+            if row_h > 0.0 {
+                let row_w = width - 2.0 * SB_PAD_PT
+                // Aligned to its end, so the field slides out from under the strip together with the rows.
+                v.row("search_slot", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .End, pad: ui.Insets { left: SB_PAD_PT, top: 0.0, right: SB_PAD_PT, bottom: 8.0 * m.search_open }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    sb_draw_field(m, look, m.search_open, row_w, row_w, false, mut v)
                 }
             }
             let waiting = sb_waiting(m)

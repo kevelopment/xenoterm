@@ -4634,7 +4634,17 @@ priv fn bt_toggle_search(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u
     }
     app.wins[wi].model.sb_indexing = bt_start_index()
     app.wins[wi].index_started_ns = now_ns
+    app.wins[wi].model.reduce_motion = bt_reduce_motion()
     bt_set_search(mut app.wins[wi], "")
+}
+
+/// Reads the Reduce Motion setting of macOS, which the window host does not report.
+priv fn bt_reduce_motion() -> bool needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return false }
+    try {
+        let out = std.sys.Process.run(std.sys.Command { args: ["read", "com.apple.universalaccess", "reduceMotion"], ..std.sys.command("/usr/bin/defaults") })?
+        out.stdout.trim() == "1"
+    } catch { _ => false }
 }
 
 priv fn bt_wall_s() -> u64 needs { std.sys.Clock } {
@@ -6736,6 +6746,7 @@ priv fn bt_tick_windows(
     while wi < app.wins.len() {
         let win_id: u64 = app.wins[wi].model.win_id
         sb_follow_active(mut app.wins[wi].model)
+        if sb_animate_search(mut app.wins[wi].model, now_ns) { app.wins[wi].model.dirty = true }
         if app.wins[wi].model.bell_flash && now_ns >= app.wins[wi].bell_until_ns {
             app.wins[wi].model.bell_flash = false
             app.wins[wi].model.dirty = true
@@ -6766,6 +6777,9 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
     let wait: u64 = if w.scene.wants_frame() && cur_wait > 16u64 { 16u64 } else { cur_wait }
     if w.model.bell_flash {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.bell_until_ns))
+    }
+    if w.model.search_open != w.model.search_track.target() {
+        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.last_present_ns.saturating_add(dm_MIN_FRAME_NS)))
     }
     if w.model.toast.len() > 0u64 && w.toast_until_ns > 0u64 {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.toast_until_ns))

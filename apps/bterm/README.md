@@ -93,8 +93,8 @@ blood build --dev bterm.main -o /tmp/bterm
   Settings > Appearance > Tab bar picks the top bar, a solid sidebar, or a glass one
   (`sidebar_glass = true`, macOS).
   Badges count notifications (bell, OSC 9/777/99, or an agent going from working to idle) in tabs
-  you are not looking at, and the Dock icon shows the total. The search field sits beside the window
-  buttons; a narrow sidebar shows a button there instead. `Cmd+Shift+F` searches open tabs and
+  you are not looking at, and the Dock icon shows the total. The search icon beside the window
+  buttons, or `Cmd+Shift+F`, opens into a field (in a row below when the sidebar is narrow) that searches open tabs and
   saved Claude Code, omp and pi conversations by title, folder and the start of each typed prompt;
   Enter reopens one in a new tab. `xeno --index-sessions` refreshes the index in
   `~/Library/Caches/xenoterm/sessions.tsv` (`~/.cache/xenoterm` elsewhere) and never changes transcripts.
