@@ -2140,3 +2140,57 @@ test "bt_face_fit flags only a face that would leave its cells" {
     assert bt_face_fit(0.0, true) == ui.terminal.FaceFit {}
     assert bt_face_fit(0.974, true) == ui.terminal.FaceFit { advance: 0.974, ligatures: true }
 }
+
+/// Widths of `text` in the regular, bold, italic and bold italic face of `win`.
+priv fn dmtm_style_widths(win: BtWin, text: str) -> [f32; 4] needs { ui.WindowHost } {
+    [
+        win.sh.measure_text(text, 40.0, win.reg_face, ""),
+        win.sh.measure_text(text, 40.0, win.bold_face, ""),
+        win.sh.measure_text(text, 40.0, win.italic_face, ""),
+        win.sh.measure_text(text, 40.0, win.bold_italic_face, ""),
+    ]
+}
+
+/// Binds each `(font_family, font_features)` in turn, as edits of the config of one window.
+priv fn dmtm_bound_widths(edits: [(str, [str])], text: str) -> Option<[f32; 4]> needs { ui.WindowHost } {
+    let .Some(win) = dmtm_bt_multi_win() else { return .None }
+    win.sh = ui.Window.open(320.0, 200.0, "faces", .Dark, .Headless { scale: .Retina2x })
+    defer win.sh.close()
+    if !win.sh.is_open() { return .None }
+    for (family, features) in edits {
+        let cfg = cfg_default()
+        cfg.font_family = family.clone()
+        cfg.font_features = features.to_vec()
+        let _ = bt_bind_window_fonts(mut win, cfg, 0)
+    }
+    .Some(dmtm_style_widths(win, text))
+}
+
+test "font features leave every style once they are removed together with a new family" {
+    if std.os.target() is .MacOs {
+        provide { ui.WindowHost } {
+            // Hoefler Text joins "fi" in all four styles, and the ligature has a width of its own.
+            let .Some(fresh) = dmtm_bound_widths([("Hoefler Text", [])], "fififififi") else { assert false; return }
+            let .Some(edited) = dmtm_bound_widths([("Courier", ["-liga"]), ("Hoefler Text", [])], "fififififi") else { assert false; return }
+            let .Some(split) = dmtm_bound_widths([("Hoefler Text", ["-liga"])], "fififififi") else { assert false; return }
+            let .Some(kept) = dmtm_bound_widths([("Courier", ["-liga"]), ("Hoefler Text", ["-liga"])], "fififififi") else { assert false; return }
+            for i in 0..4 {
+                assert edited[i] == fresh[i]
+                assert split[i] != fresh[i]
+                assert kept[i] == split[i]
+            }
+        }
+    }
+}
+
+test "a font family starting with @ counts as not found" {
+    if std.os.target() is .MacOs {
+        provide { ui.WindowHost } {
+            let .Some(system) = dmtm_bound_widths([("", [])], "MMMiii") else { assert false; return }
+            for family in ["@bold", "@italic", "@bold italic", "@", "@nothing"] {
+                let .Some(got) = dmtm_bound_widths([("Courier", []), (family.clone(), [])], "MMMiii") else { assert false; return }
+                assert got == system
+            }
+        }
+    }
+}

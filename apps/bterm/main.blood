@@ -2451,7 +2451,8 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
     if !fam_same {
         win.bound_font_family = want.clone()
         let is_linux_mono = std.os.linux() && std.text.eq_ignore_ascii_case(want, "monospace")
-        if !want.is_empty() && !is_linux_mono {
+        // The host reads a leading `@` as a style of another slot, never as a family.
+        if !want.is_empty() && !is_linux_mono && !want.starts_with("@") {
             let reg: u8 = if win.sh.font(bt_FACE_REG_CUSTOM, want, 0u8) { bt_FACE_REG_CUSTOM } else { ui.FACE_MONO }
             let bold: u8 = if reg == ui.FACE_MONO {
                 dm_try_bind_bold(mut win.sh)

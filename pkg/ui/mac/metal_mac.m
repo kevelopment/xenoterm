@@ -1027,18 +1027,8 @@ static CTFontRef with_optical_size(CTFontRef base, CGFloat pt) {
     return base;
 }
 
-// Caller holds font_mu.
-static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) {
-    // A zero size is the invalid/non-positive sentinel: draw nothing, never clamp up to 6 pt.
-    if (!m || size_milli == 0u) return NULL;
-    for (uint32_t i = 0; i < m->font_count; i++) {
-        if (m->fonts[i].size_milli == size_milli && m->fonts[i].face == face) {
-            m->fonts[i].last_use = ++m->font_clock;
-            return m->fonts[i].font;
-        }
-    }
-    CGFloat pt = (CGFloat)size_milli / 64.0;
-    if (pt < 6.0) pt = 6.0;
+// A new font for slot `face`, without the features set on the slot. Caller holds font_mu.
+static CTFontRef make_font_locked(UiMetal *m, CGFloat pt, uint8_t face) {
     CTFontRef base = NULL;
     bool system_face = false;
     if (m->faces[face].desc) {
@@ -1080,6 +1070,23 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) 
     if (!base) base = CTFontCreateWithName(CFSTR("Helvetica"), pt, NULL);
     if (!base) return NULL;
     if (system_face) base = with_optical_size(base, pt);
+    return base;
+}
+
+// Caller holds font_mu.
+static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) {
+    // A zero size is the invalid/non-positive sentinel: draw nothing, never clamp up to 6 pt.
+    if (!m || size_milli == 0u) return NULL;
+    for (uint32_t i = 0; i < m->font_count; i++) {
+        if (m->fonts[i].size_milli == size_milli && m->fonts[i].face == face) {
+            m->fonts[i].last_use = ++m->font_clock;
+            return m->fonts[i].font;
+        }
+    }
+    CGFloat pt = (CGFloat)size_milli / 64.0;
+    if (pt < 6.0) pt = 6.0;
+    CTFontRef base = make_font_locked(m, pt, face);
+    if (!base) return NULL;
     if (m->faces[face].features) base = with_feature_array(base, pt, m->faces[face].features);
     // The cache always owns the face it returns: a new one takes a free slot, and a full cache
     // releases its coldest face before overwriting it, so a frame never adds an uncached +1
@@ -1237,7 +1244,10 @@ static CTFontDescriptorRef family_desc(CFStringRef name, uint8_t w) {
 // family has none. The only way to the styles of the system mono, which no name reaches.
 static CTFontDescriptorRef sibling_desc(UiMetal *m, uint8_t base, CTFontSymbolicTraits want) {
     const CTFontSymbolicTraits mask = kCTFontBoldTrait | kCTFontItalicTrait;
-    CTFontRef from = copy_font(m, (uint16_t)(13u * 64u), base);
+    // Without the slot's features: the descriptor would keep them after the slot drops them.
+    os_unfair_lock_lock(&m->font_mu);
+    CTFontRef from = make_font_locked(m, 13.0, base);
+    os_unfair_lock_unlock(&m->font_mu);
     if (from && (want & kCTFontBoldTrait) && base == FACE_MONO) {
         // The bold trait would answer the system mono with its semibold: start from the bold one.
         @autoreleasepool {
