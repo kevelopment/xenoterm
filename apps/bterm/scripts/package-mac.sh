@@ -449,6 +449,7 @@ cat > "$PLIST" <<'PLIST'
   <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSEnvironment</key><dict><key>MallocLargeCache</key><string>0</string></dict>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>

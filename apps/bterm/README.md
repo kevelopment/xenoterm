@@ -166,7 +166,7 @@ blood build --dev bterm.main -o /tmp/bterm
   `$XDG_CONFIG_HOME/xenoterm/config.toml` or `~/.config/xenoterm/config.toml` (`%APPDATA%\xenoterm\config.toml`
   on Windows), or the path passed to `--config`. Interactive edits in Settings persist via
   comment-preserving atomic updates (`cio_save_field`), and external edits are polled every
-  500 ms. Headless `--demo --screenshot` runs without `--config` use `cfg_default()` for
+  500 ms (every second when nothing happens). Headless `--demo --screenshot` runs without `--config` use `cfg_default()` for
   deterministic output.
 - **Shell integration:** enabled by default (`shell_integration = true`; disable in Settings or
   `config.toml`). Stages hooks for Zsh, Bash, and Fish under the user cache directory (skipped when

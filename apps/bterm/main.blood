@@ -37,6 +37,8 @@ priv const dm_PTY_POLL_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
 // thread-safe, ABA-guarded `blood_ui_post_event` wake entry directly for the background PTY worker.
 priv shareable extern service DmHostPostSys {
     fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+    @target(os: "macos")
+    fn read_burst(fd: i32, mut into: [u8]) -> u64 = "xeno_read_burst"
 }
 
 /// Non-null Win32 handle/pointer crossing `BtWinHostSys` as LLVM `ptr`, matching `std.rt.WinPtr`
@@ -88,6 +90,8 @@ priv extern service BtWinHostSys {
     fn has_lid() -> u64 = "xeno_has_lid"
     @target(os: "macos")
     fn lid_guard(pid: u64) -> u64 = "xeno_lid_guard"
+    @target(os: "macos")
+    fn drop_malloc_setting() -> () = "xeno_drop_malloc_setting"
     @c_symbol("xeno_menu_tick")
     fn menu_tick() -> std.ffi.CFn<ui.LiveEventCAbi>
 }
@@ -1999,7 +2003,10 @@ priv const bt_TOAST_NS: u64 = 2_800_000_000u64
 priv const bt_FACE_REG_CUSTOM: u8 = ui.FACE_USER + 3u8
 priv const bt_RESIZE_FLUSH_NS: u64 = 100_000_000u64
 priv const bt_INDEX_TIMEOUT_NS: u64 = 120000000000
-priv const bt_IDLE_POLL_MS: u64 = 250u64
+priv const bt_IDLE_POLL_MS: u64 = 500u64
+/// Without input or output for `bt_CALM_AFTER_NS`, the periodic checks run once a second.
+priv const bt_CALM_AFTER_NS: u64 = 5000000000
+priv const bt_CALM_POLL_NS: u64 = 1000000000
 priv const bt_PALETTE_MAX_QUERY_BYTES: u64 = 128u64
 
 priv const bt_SCROLLBACK_PRESETS: [u64; 10] = [
@@ -2138,6 +2145,8 @@ priv struct BtApp {
     quitting: bool = false,
     priv dock_badge: u64 = 0,
     priv awake: AwState = AwState {},
+    /// Last input or output in any window.
+    priv active_ns: u64 = 0,
     /// Whether this run saves its tabs, and what it saved last.
     priv keeps_tabs: bool = false,
     priv saved_tabs: str = "",
@@ -7032,6 +7041,7 @@ priv fn bt_apply_mux_events(
     if events.len() == 0u64 {
         return
     }
+    app.active_ns = now_ns
     let close_hint: str = if app.platform is ui.terminal.HostPlatform.MacOs {
         "\r\n[press Enter, Space, or Cmd+W to close]\r\n"
     } else {
@@ -7198,8 +7208,13 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
     wait
 }
 
+priv fn bt_poll_ns(app: BtApp, now_ns: u64) -> u64 {
+    if dm_elapsed_ns(app.active_ns, now_ns) >= bt_CALM_AFTER_NS { bt_CALM_POLL_NS } else { bt_CONFIG_POLL_NS }
+}
+
 priv fn bt_compute_wait_ms(app: BtApp, now_ns: u64) -> u64 {
-    let wait: u64 = if app.inline_locals.len() > 0u64 { 4u64 } else { bt_IDLE_POLL_MS }
+    let poll_ns = bt_poll_ns(app, now_ns)
+    let wait: u64 = if app.inline_locals.len() > 0u64 { 4u64 } else if poll_ns == bt_CALM_POLL_NS { bt_CALM_POLL_NS / 1000000 } else { bt_IDLE_POLL_MS }
     let wi: u64 = 0u64
     while wi < app.wins.len() {
         wait = bt_win_wait_ms(app.wins[wi], now_ns, wait)
@@ -7209,7 +7224,7 @@ priv fn bt_compute_wait_ms(app: BtApp, now_ns: u64) -> u64 {
         wi += 1u64
     }
     if !app.cfg_store.path.is_empty() {
-        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(app.last_cfg_poll_ns.saturating_add(bt_CONFIG_POLL_NS)))
+        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(app.last_cfg_poll_ns.saturating_add(poll_ns)))
     }
     wait
 }
@@ -7396,6 +7411,7 @@ priv fn bt_run_app_inner(
         let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
         bt_poll_all_windows(mut app, wait_ms, mut polled)
         let ev_now_ns: u64 = std.sys.Clock.now()
+        if polled.len() > 0 { app.active_ns = ev_now_ns }
         for pair in move polled {
             let (wid, evs) = move pair
             let win_had_input: bool = false
@@ -7438,7 +7454,7 @@ priv fn bt_run_app_inner(
         }
         at_receive(mut app, mux, post_ns)
         bt_tick_windows(mut app, mux, post_ns)
-        if !app.cfg_store.path.is_empty() && dm_elapsed_ns(app.last_cfg_poll_ns, post_ns) >= bt_CONFIG_POLL_NS {
+        if !app.cfg_store.path.is_empty() && dm_elapsed_ns(app.last_cfg_poll_ns, post_ns) >= bt_poll_ns(app, post_ns) {
             app.last_cfg_poll_ns = post_ns
             bt_sync_search(mut app, post_ns)
             ag_tick(mut app, mux, post_ns)
@@ -7496,6 +7512,7 @@ priv fn bt_consume_app(move app: BtApp) needs { ui.WindowHost, pty.PtySys, std.o
 priv fn bt_run_app(parsed: DmArgs) -> u8
     needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, DmHostPostSys, BtWinHostSys, BtConsoleHost, std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
 {
+    if std.os.target() is .MacOs { BtWinHostSys.drop_malloc_setting() }
     let is_demo: bool = parsed.mode is DmMode.Demo
     let is_headless: bool = parsed.screenshot is .Some(_)
     let platform: ui.terminal.HostPlatform = ui.terminal.HostPlatform.current()

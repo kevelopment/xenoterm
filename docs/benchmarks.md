@@ -24,6 +24,34 @@ trigger is not known, so don't quote this number on its own.
 Sleeping agents, one run: 10 idle Claude Code sessions used about 700 MB in total, and 62 MB with 9
 of them asleep.
 
+## After the first round of improvements: 30 December 2026
+
+Xenoterm before and after, both measured in a real but fully transparent window behind the others, so
+these are not a direct comparison with the table above. Another run with visible windows is due.
+
+| | Before | After | |
+|---|---|---|---|
+| Memory, 1 tab, idle for 20 s | 190 MB | 51 MB (2) | 3.7× less |
+| Memory, 10 tabs with full scrollback | 320 MB | 72 MB (2) | 4.5× less |
+| Memory, 1 tab after printing 270 MB | 221 MB | 66 MB (2) | 3.3× less |
+| CPU idle, 1 tab | 0.46% | 0.05% | 9× less |
+| CPU idle, 10 tabs | 0.32% | 0.06% | 5× less |
+| Print 60 MB of plain text | 0.41 s | 0.21 s | 2× faster |
+| Print 30 MB of colored text | 0.19 s | 0.14 s | 1.3× faster |
+| CPU with an agent-like stream | 5.8% | 5.8% | same |
+| Peak memory while printing | 221 MB | 200 MB | 10% less |
+
+(2) About 29 MB more while the display is off, because macOS then keeps two more window images.
+
+What changed:
+
+- The cursor stops blinking after 10 seconds without input or output instead of 60. Every frame makes
+  the graphics driver keep about 90 MB for another second or two, so a blinking cursor held on to it.
+- Window images that are not on screen are released after 2 seconds without a new frame.
+- Freed scrollback goes back to macOS. It used to stay with the app after it was compressed.
+- Reading output waits a few microseconds for more before going to sleep.
+- The periodic checks run once a second instead of up to 20 times when nothing happens.
+
 ## Setup
 
 - MacBook with Apple M5 Pro, 64 GB, macOS 27.2, on AC power.
@@ -47,6 +75,8 @@ of them asleep.
 Some numbers can't drop much further, whatever the terminal does:
 
 - macOS hands terminal output over about 1 KB at a time. A simple program that reads the same output
-  and throws it away needs 0.31 s for the plain text and 0.19 s for the colored text. Reading and
-  parsing on separate threads can beat that, as Ghostty shows, but not by a factor of ten.
+  and throws it away needs 0.17 s for the plain text and 0.10 s for the colored text at best.
+- The graphics driver takes about 90 MB as soon as anything is drawn, even in an empty test program, and
+  gives it back about two seconds after the last frame.
+- Drawing 30 empty frames a second costs about 1.6% CPU.
 - `/usr/bin/login` alone takes about 40 ms, and zsh 3 ms, before macOS app launch time.

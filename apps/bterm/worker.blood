@@ -1131,6 +1131,8 @@ priv const bt_MUX_PANE_TOKEN_BASE: u64 = 100u64
 priv const bt_MUX_MAX_RX_PER_PANE: u64 = 2_097_152u64
 priv const bt_MUX_MAX_TX_PER_PANE: u64 = 16_777_216u64
 priv const bt_MUX_READ_CAP: u64 = 65_536u64
+priv const bt_MUX_CALM_AFTER_NS: u64 = 2000000000
+priv const bt_MUX_CALM_CHECK_NS: u64 = 1000000000
 priv const bt_MUX_COALESCE_MAX_BYTES: u64 = 262_144u64
 priv const bt_MUX_SHORT_POLL_NS: u64 = 10_000_000u64
 priv const bt_MUX_WIN_ACTIVE_POLL_NS: u64 = 2_000_000u64
@@ -1561,12 +1563,14 @@ priv fn bt_mux_worker_main(
     let slots: Vec<BtMuxSlot> = Vec.new<BtMuxSlot>()
     let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
     let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bt_MUX_READ_CAP)
+    let burst: buf<u8> = std.buf.filled<u8>(if std.os.target() is .MacOs { bt_MUX_COALESCE_MAX_BYTES } else { 0u64 }, 0u8)
     let out_events: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
     let queued_snap: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
     let batch_rx_bytes: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
     let hosts_to_wake: Vec<u64> = Vec.new<u64>()
     let reported_poll_err: bool = false
     let last_io_ns: u64 = 0u64
+    let active_ns: u64 = 0u64
     loop {
         let step_opt: Option<Vec<BtMuxCmd>> = std.sync.Shared.with_mutex<Vec<BtMuxShared>, Option<Vec<BtMuxCmd>>>(shared, |mut stb: Vec<BtMuxShared>| -> Option<Vec<BtMuxCmd>> {
             if stb[0u64].shutdown {
@@ -1647,6 +1651,15 @@ priv fn bt_mux_worker_main(
                     rx_buf.clear()
                     let reads: u64 = 0u64
                     let saw_more: bool = false
+                    if (std.os.target() is .MacOs) && slots[i].fd >= 0i32 {
+                        let n: u64 = {
+                            let into: [u8] = std.buf.slice_mut<u8>(mut burst, 0u64, burst.len())
+                            DmHostPostSys.read_burst(slots[i].fd, mut into)
+                        }
+                        rx_buf.push_bytes(std.buf.slice<u8>(burst, 0u64, n))
+                        cur_queued += n
+                        saw_more = n >= burst.len()
+                    }
                     while reads < dm_POSIX_RETRY_READS && rx_buf.len() < bt_MUX_READ_CAP && cur_queued < bt_MUX_MAX_RX_PER_PANE {
                         let status: ui.terminal.PollRead = try {
                             slots[i].local.poll_read(mut rx_buf)?
@@ -1738,6 +1751,7 @@ priv fn bt_mux_worker_main(
                 i += 1u64
             }
         }
+        if had_cmds || out_events.len() > 0u64 { active_ns = if now_ns > 0u64 { now_ns } else { std.sys.Clock.now() } }
         if (had_cmds || out_events.len() > 0u64) && (std.os.target() is .Windows) {
             last_io_ns = if now_ns > 0u64 { now_ns } else { std.sys.Clock.now() }
         }
@@ -1828,7 +1842,8 @@ priv fn bt_mux_worker_main(
         } else if need_reap_poll {
             .Some(dm_EXIT_REAP_POLL_NS)
         } else if slots.len() > 0u64 {
-            .Some(dm_LINE_MODE_CHECK_INTERVAL_NS)
+            // A password prompt comes with output or typing, so a quiet terminal is looked at less often.
+            .Some(if dm_elapsed_ns(active_ns, now_ns) < bt_MUX_CALM_AFTER_NS { dm_LINE_MODE_CHECK_INTERVAL_NS } else { bt_MUX_CALM_CHECK_NS })
         } else {
             .None
         }

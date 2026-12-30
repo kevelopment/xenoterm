@@ -5609,6 +5609,51 @@ static void release_windowed_offscreen(UiMetal *m, bool gpu_idle) {
     }
 }
 
+// A CAMetalLayer keeps every drawable it ever handed out, a full window of pixels each, although
+// one is on screen. Changing drawableSize drops the spare ones, and the next frame gets new ones.
+#define DRAWABLE_IDLE_NS 2000000000uLL
+
+@interface UiDrawableTrim : NSObject
+@property (nonatomic) uint64_t used_ns;
+@property (nonatomic) bool pending;
+@end
+@implementation UiDrawableTrim
+@end
+
+static void trim_drawables_after(CAMetalLayer *layer, UiDrawableTrim *trim, uint64_t delay_ns) {
+    __weak CAMetalLayer *weak = layer;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_ns), dispatch_get_main_queue(), ^{
+        CAMetalLayer *l = weak;
+        if (!l) return;
+        uint64_t idle = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - trim.used_ns;
+        if (idle < DRAWABLE_IDLE_NS) {
+            trim_drawables_after(l, trim, DRAWABLE_IDLE_NS - idle);
+            return;
+        }
+        trim.pending = false;
+        CGSize size = l.drawableSize;
+        l.maximumDrawableCount = 2;
+        l.drawableSize = CGSizeMake(1.0, 1.0);
+        l.drawableSize = size;
+    });
+}
+
+// Call on the main thread with each frame.
+static void note_drawable_use(CAMetalLayer *layer) {
+    static char key;
+    if (!layer || !NSThread.isMainThread) return;
+    UiDrawableTrim *trim = objc_getAssociatedObject(layer, &key);
+    if (!trim) {
+        trim = [UiDrawableTrim new];
+        objc_setAssociatedObject(layer, &key, trim, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    trim.used_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (trim.pending) return;
+    trim.pending = true;
+    layer.maximumDrawableCount = 3;
+    trim_drawables_after(layer, trim, DRAWABLE_IDLE_NS);
+}
+
 static bool ensure_offscreen_texture(UiMetal *m) {
     uint32_t pw, ph;
     offscreen_target_dims(m, &pw, &ph);
@@ -7405,6 +7450,7 @@ uint64_t ui_metal_render_frame(
             target_tex = m->offscreen_tex;
         } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
+            note_drawable_use(m->layer);
             drawable = [m->layer nextDrawable];
             if (!drawable) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);

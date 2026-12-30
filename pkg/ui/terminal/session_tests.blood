@@ -1,6 +1,6 @@
 /// Unit tests for `session.blood`: key encoding, mouse forwarding vs Shift bypass, alt-scroll,
 /// selection + copy, find bar navigation/case sensitivity, safe paste confirmation, prompt jump,
-/// DEC 2026 sync-output timeout release, 60 s idle blink stop, debounced + in-band resize, and
+/// DEC 2026 sync-output timeout release, 10 s idle blink stop, debounced + in-band resize, and
 /// safe vs unsafe link hover/open.
 namespace ui.terminal
 
@@ -223,7 +223,7 @@ test "PaneState DEC 2026 holds snapshot and releases after 1 second safety timeo
     assert s.snap.rows[0u64].runs[0u64].text == "after"
 }
 
-test "PaneState cursor blinks at 530 ms and stops solid after 60 s idle" {
+test "PaneState cursor blinks at 530 ms and stops solid after 10 s idle" {
     let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
     let actions: Vec<PaneAction> = Vec.new<PaneAction>()
     assert s.cursor_blink_on
@@ -231,8 +231,8 @@ test "PaneState cursor blinks at 530 ms and stops solid after 60 s idle" {
     assert !s.cursor_blink_on
     s.tick(1_060_000_000u64, mut actions)
     assert s.cursor_blink_on
-    // After 60 s idle, even at an odd 530 ms multiple, cursor stays solid on.
-    s.tick(60_530_000_000u64, mut actions)
+    // After 10 s idle, even at an odd 530 ms multiple, cursor stays solid on.
+    s.tick(10_070_000_000u64, mut actions)
     assert s.cursor_blink_on
 }
 

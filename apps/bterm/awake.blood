@@ -53,7 +53,7 @@ priv fn aw_busy(app: BtApp) -> bool needs { pty.PtySys } {
     false
 }
 
-/// Runs with the config check twice a second and only calls the system when something changes.
+/// Runs with the periodic config check and only calls the system when something changes.
 priv fn aw_tick(mut app: BtApp, now_ns: u64) needs { BtWinHostSys, pty.PtySys } {
     if !(std.os.target() is .MacOs) { return }
     if app.awake.has_lid is .None { app.awake.has_lid = .Some(BtWinHostSys.has_lid() != 0) }

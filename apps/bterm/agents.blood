@@ -1008,7 +1008,7 @@ priv fn ag_step_minutes(cur: u64, dir: i32) -> u64 {
     out
 }
 
-/// Runs twice a second. Without a pending check it only compares a few fields.
+/// Runs twice a second, once when nothing happens. Without a pending check it only compares a few fields.
 priv fn ag_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let limit_ns = app.cfg.sleep_after_minutes * 60000000000
     let procs: Option<Vec<AgProc>> = .None

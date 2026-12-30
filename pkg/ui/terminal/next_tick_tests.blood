@@ -24,14 +24,14 @@ test "next_tick_deadline_ns tracks blink phase, idle stop, and unfocused restore
     // Past first toggle while still on -> due immediately.
     assert s.next_tick_deadline_ns(1_530_000_000u64) == .Some(1_530_000_000u64)
 
-    // Near the 60 s idle stop (61 s), clamps to idle_stop instead of overshooting.
-    s.blink_epoch_ns = 60_800_000_000u64
-    assert s.next_tick_deadline_ns(60_800_000_000u64) == .Some(61_000_000_000u64)
+    // Near the 10 s idle stop (11 s), clamps to idle_stop instead of overshooting.
+    s.blink_epoch_ns = 10_800_000_000u64
+    assert s.next_tick_deadline_ns(10_800_000_000u64) == .Some(11_000_000_000u64)
 
-    // Past 60 s idle stop with cursor on -> None; with cursor off -> immediate.
-    assert s.next_tick_deadline_ns(61_000_000_000u64) == .None
+    // Past 10 s idle stop with cursor on -> None; with cursor off -> immediate.
+    assert s.next_tick_deadline_ns(11_000_000_000u64) == .None
     s.cursor_blink_on = false
-    assert s.next_tick_deadline_ns(61_000_000_000u64) == .Some(61_000_000_000u64)
+    assert s.next_tick_deadline_ns(11_000_000_000u64) == .Some(11_000_000_000u64)
 
     // Unfocused with cursor off -> immediate; with cursor on -> None.
     s.focused = false
