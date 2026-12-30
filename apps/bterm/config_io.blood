@@ -199,15 +199,15 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
 /// then `HOME`.
 priv fn cio_default_config_path() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
-        return .Some(cio_join_rel(xdg, "bterm/config.toml", '/'))
+        return .Some(cio_join_rel(xdg, "xenoterm/config.toml", '/'))
     }
     if std.os.target() is .Windows {
         if std.sys.Env.var_non_empty("APPDATA") is .Some(appdata) {
-            return .Some(cio_join_rel(appdata, "bterm\\config.toml", '\\'))
+            return .Some(cio_join_rel(appdata, "xenoterm\\config.toml", '\\'))
         }
     }
     if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-        return .Some(cio_join_rel(home, ".config/bterm/config.toml", '/'))
+        return .Some(cio_join_rel(home, ".config/xenoterm/config.toml", '/'))
     }
     .None
 }

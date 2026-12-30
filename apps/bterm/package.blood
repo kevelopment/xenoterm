@@ -7,9 +7,9 @@ Package {
     entry: "bterm.main"
     windows: Windows {
         icon: "assets/bterm.ico"
-        product: "Blood Terminal"
-        description: "Blood Terminal"
-        company: "Anomaly"
+        product: "Xenoterm"
+        description: "Xenoterm"
+        company: "Xenoterm"
         copyright: "Copyright (c) 2026 Anomaly"
     }
     deps: [

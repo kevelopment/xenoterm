@@ -3465,7 +3465,7 @@ priv fn confirm_heading(kind: BtConfirmKind) -> str {
         .ClosePane(_) => "Close pane?",
         .CloseTab(_) => "Close tab?",
         .CloseWindow => "Close window?",
-        .QuitApp => "Quit Blood Terminal?",
+        .QuitApp => "Quit Xenoterm?",
         .ImportGhostty => "Replace existing config?",
         .ClipboardWrite => "Allow clipboard write?",
     }

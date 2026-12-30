@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build, bundle, sign, verify, and optionally install `Blood Terminal.app` on macOS.
+# Build, bundle, sign, verify, and optionally install `Xenoterm.app` on macOS.
 #
 # Usage:
 #   bash apps/bterm/scripts/package-mac.sh [OPTIONS]
 #
 # Options:
-#   --dev                  Build `Blood Terminal Dev.app` (com.anomaly.blood-terminal.dev)
+#   --dev                  Build `Xenoterm Dev.app` (io.github.kevelopment.xenoterm.dev)
 #   --release              Require timestamped hardened-runtime signing (no ad-hoc/dev fallback)
 #   --no-build             Reuse the existing staged binary at `<out>/bterm.stage`
 #   --stage-only <bin> <app.app>  Package an already-built binary into `<app.app>` without compiling
@@ -139,20 +139,20 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ "$(uname -s)" == "Darwin" ]] || die "macOS (Darwin) is required to build Blood Terminal.app"
+[[ "$(uname -s)" == "Darwin" ]] || die "macOS (Darwin) is required to build Xenoterm.app"
 [[ "$DEV_MODE" == "1" && "$RELEASE_MODE" == "1" ]] && die_usage "--dev and --release are mutually exclusive"
 [[ "$STAGE_ONLY" == "1" && ( "$DO_INSTALL" == "1" || -n "$UPDATE_BIN" ) ]] && die_usage "--stage-only cannot be combined with --install or --update-bin"
 [[ "$RELEASE_MODE" == "1" && "$UNSIGNED" == "1" ]] && die_usage "--release cannot be combined with --unsigned"
 [[ "$RELEASE_MODE" == "1" && "$SIGN_ID" == "-" ]] && die_usage "--release cannot use ad-hoc signing (--sign-id -)"
 
 if [[ "$DEV_MODE" == "1" ]]; then
-  DISPLAY_NAME="Blood Terminal Dev"
-  BUNDLE_NAME="Blood Terminal Dev.app"
-  BUNDLE_ID="${BUNDLE_ID_OVERRIDE:-com.anomaly.blood-terminal.dev}"
+  DISPLAY_NAME="Xenoterm Dev"
+  BUNDLE_NAME="Xenoterm Dev.app"
+  BUNDLE_ID="${BUNDLE_ID_OVERRIDE:-io.github.kevelopment.xenoterm.dev}"
 else
-  DISPLAY_NAME="Blood Terminal"
-  BUNDLE_NAME="Blood Terminal.app"
-  BUNDLE_ID="${BUNDLE_ID_OVERRIDE:-com.anomaly.blood-terminal}"
+  DISPLAY_NAME="Xenoterm"
+  BUNDLE_NAME="Xenoterm.app"
+  BUNDLE_ID="${BUNDLE_ID_OVERRIDE:-io.github.kevelopment.xenoterm}"
 fi
 
 [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9.-]+$ ]] || die_usage "invalid bundle identifier: $BUNDLE_ID"
@@ -373,8 +373,8 @@ register_cleanup "$TMP_ICON_OUT"
 TMP_APP="$TMP_ROOT/$BUNDLE_NAME"
 
 mkdir -p "$TMP_APP/Contents/MacOS" "$TMP_APP/Contents/Resources"
-cp -f "$BIN_STAGE" "$TMP_APP/Contents/MacOS/bterm"
-chmod 0755 "$TMP_APP/Contents/MacOS/bterm"
+cp -f "$BIN_STAGE" "$TMP_APP/Contents/MacOS/xeno"
+chmod 0755 "$TMP_APP/Contents/MacOS/xeno"
 
 ICON_BUNDLE="$APP_SRC_DIR/assets/AppIcon.icon"
 ICON_PNG="$ICON_BUNDLE/Assets/guillotine-steel.png"
@@ -432,7 +432,7 @@ cat > "$PLIST" <<'PLIST'
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleExecutable</key><string>bterm</string>
+  <key>CFBundleExecutable</key><string>xeno</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>

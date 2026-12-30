@@ -1,4 +1,7 @@
-# `apps/bterm`
+# Xenoterm
+
+Xenoterm (command: `xeno`) is a fork of bterm, the terminal in [Blood](https://github.com/anomalyco/blood). The
+source folder and namespace keep the name `bterm`, so upstream changes still merge.
 
 Standalone interactive terminal application (`bterm.main`, `namespace bterm`) hosting
 [`pkg/ui/terminal`](../../pkg/ui/terminal/) in native `pkg/ui` windows with multi-window,
@@ -23,7 +26,7 @@ blood build --dev bterm.main -o /tmp/bterm
 /tmp/bterm
 /tmp/bterm --demo
 /tmp/bterm --dir ~/code --dark
-/tmp/bterm --config ~/.config/bterm/config.toml
+/tmp/bterm --config ~/.config/xenoterm/config.toml
 /tmp/bterm --light --cmd "ls -la"
 /tmp/bterm --ws ws://127.0.0.1:4096/api/pty/<id>/connect --allow-insecure --allow-private-ips
 /tmp/bterm --demo --headless-mode splits --screenshot /tmp/bterm-splits.png
@@ -89,10 +92,10 @@ blood build --dev bterm.main -o /tmp/bterm
   Badges count notifications (bell, OSC 9/777/99, or an agent going from working to idle) in tabs
   you are not looking at, and the Dock icon shows the total. `Cmd+Shift+F` searches open tabs and
   saved Claude Code, omp and pi conversations by title, folder and the start of each typed prompt;
-  Enter reopens one in a new tab. `bterm --index-sessions` refreshes the index in
-  `~/Library/Caches/bterm/sessions.tsv` (`~/.cache/bterm` elsewhere) and never changes transcripts.
+  Enter reopens one in a new tab. `xeno --index-sessions` refreshes the index in
+  `~/Library/Caches/xenoterm/sessions.tsv` (`~/.cache/xenoterm` elsewhere) and never changes transcripts.
 - **Configuration & hot-reload:** by default `bterm` loads and saves its TOML config at
-  `$XDG_CONFIG_HOME/bterm/config.toml` or `~/.config/bterm/config.toml` (`%APPDATA%\bterm\config.toml`
+  `$XDG_CONFIG_HOME/xenoterm/config.toml` or `~/.config/xenoterm/config.toml` (`%APPDATA%\xenoterm\config.toml`
   on Windows), or the path passed to `--config`. Interactive edits in Settings persist via
   comment-preserving atomic updates (`cio_save_field`), and external edits are polled every
   500 ms. Headless `--demo --screenshot` runs without `--config` use `cfg_default()` for
@@ -110,7 +113,7 @@ blood build --dev bterm.main -o /tmp/bterm
   40 pt unified titlebar clear of the 138 pt host caption buttons with `HTCLIENT` cutouts for tabs
   and actions, and registers global Quick Terminal hotkeys via Win32 virtual key codes.
   `package.blood` embeds the multi-size `assets/bterm.ico` icon and `VERSIONINFO` metadata
-  (`Blood Terminal`, `Anomaly`) via `Package.windows`.
+  (`Xenoterm`) via `Package.windows`.
 - **Exit behavior:** in the multi-pane host, a pane whose child exits with status `0` closes
   automatically (closing its tab if last, its window if last, and exiting when no windows remain).
   Non-zero exits keep the pane open with an inline status banner until `Enter`, `Space`, or the

@@ -1,3 +1,17 @@
+# Xenoterm
+
+A light native terminal for running many coding agents: tabs in a sidebar with notification badges, and search across saved Claude Code, omp and pi conversations. The command is `xeno`.
+
+Xenoterm is a fork of bterm, the terminal in [Blood](https://github.com/anomalyco/blood), and is not affiliated with the Blood team. This repository keeps the whole Blood source, because the app is built from it. The app is in [`apps/bterm`](apps/bterm/README.md).
+
+```sh
+bash apps/bterm/scripts/package-mac.sh   # builds target/bterm-mac/Xenoterm.app
+```
+
+Everything below is the original Blood README.
+
+---
+
 <div align="center">
 
 <img src="docs/assets/blood.svg" alt="Blood" width="320">

@@ -1982,7 +1982,7 @@ test "fatal startup stderr attaches parent console before writing and surfaces t
                 assert dm_run_single(parsed) == 2u8
                 assert BtConsoleHost.TestControl.stats() == (1u64, 42u64, 0u64)
                 let err = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes().view_of())
-                assert err == "[attached]bterm: environment variable for --auth-env is unset\n"
+                assert err == "[attached]xeno: environment variable for --auth-env is unset\n"
             }
         }
         // Already-redirected stderr skips AttachConsole even when stdout is unset.
@@ -1993,7 +1993,7 @@ test "fatal startup stderr attaches parent console before writing and surfaces t
                 assert dm_run_single(parsed) == 2u8
                 assert BtConsoleHost.TestControl.stats() == (0u64, 0u64, 0u64)
                 let err = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes().view_of())
-                assert err == "bterm: environment variable for --auth-env is unset\n"
+                assert err == "xeno: environment variable for --auth-env is unset\n"
             }
         }
         // Invalid --ws URL fails before showing a window and reports a redacted error after attach.
@@ -2029,9 +2029,9 @@ test "fatal startup stderr attaches parent console before writing and surfaces t
         provide { std.sys.Stdio.Capture } {
             provide { BtConsoleHost.Test } {
                 BtConsoleHost.TestControl.reset(0u64, 0u64, 0u64)
-                bt_write_fatal_stderr("bterm: bad \x1b[31mred\x1b[0m\x07\x7f\u{0085}\u{202E}\u{2028}a\nb\n")
+                bt_write_fatal_stderr("xeno: bad \x1b[31mred\x1b[0m\x07\x7f\u{0085}\u{202E}\u{2028}a\nb\n")
                 let err = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes().view_of())
-                assert err == "[attached]bterm: bad  [31mred [0m    a b\n"
+                assert err == "[attached]xeno: bad  [31mred [0m    a b\n"
             }
         }
         for (err_h, want_attach, prefix) in [(0u64, 1u64, "[attached]"), (77u64, 0u64, "")] {
@@ -2042,7 +2042,7 @@ test "fatal startup stderr attaches parent console before writing and surfaces t
                     assert dm_run(bad_arg) == 2u8
                     assert BtConsoleHost.TestControl.stats() == (want_attach, 0u64, 0u64)
                     let err = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes().view_of())
-                    assert err == "${prefix}bterm: unknown option: --bad- [2J  opt\n"
+                    assert err == "${prefix}xeno: unknown option: --bad- [2J  opt\n"
                 }
             }
         }
@@ -2068,10 +2068,10 @@ test "fatal startup stderr attaches parent console before writing and surfaces t
                 assert BtConsoleHost.TestControl.stats().0 == 1u64
                 let err = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes().view_of())
                 if has_host {
-                    assert err.starts_with("[attached]bterm: failed to connect WebSocket: ")
+                    assert err.starts_with("[attached]xeno: failed to connect WebSocket: ")
                     assert err.contains("example.com/p q") && !err.contains("\u{0085}") && !err.contains("\u{202E}") && err.ends_with("\n")
                 } else {
-                    assert err == "[attached]bterm: failed to open window\n"
+                    assert err == "[attached]xeno: failed to open window\n"
                 }
             }
         }

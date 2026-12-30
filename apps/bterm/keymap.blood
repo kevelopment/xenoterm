@@ -956,7 +956,7 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Toggle Quick Terminal", "Window", .ToggleQuickTerminal)
     km_push_palette_cmd(mut out, bindings, platform, "Toggle Sidebar", "Window", .ToggleSidebar)
     km_push_palette_cmd(mut out, bindings, platform, "Search Conversations", "Window", .SearchConversations)
-    km_push_palette_cmd(mut out, bindings, platform, "Quit bterm", "Window", .QuitApp)
+    km_push_palette_cmd(mut out, bindings, platform, "Quit Xenoterm", "Window", .QuitApp)
 
     km_push_palette_cmd(mut out, bindings, platform, "Copy", "Edit", .Copy)
     km_push_palette_cmd(mut out, bindings, platform, "Paste", "Edit", .Paste)

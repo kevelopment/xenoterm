@@ -450,9 +450,9 @@ priv fn bt_write_str_file(path: str, content: str) -> bool needs { std.sys.Fs, s
 priv fn bt_shell_integration_root() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("HOME") is .Some(home) && home.len() > 0u64 {
         if std.os.target_os() == 1u8 {
-            return .Some(std.text.concat(home, "/Library/Caches/bterm/shell-integration"))
+            return .Some(std.text.concat(home, "/Library/Caches/xenoterm/shell-integration"))
         }
-        return .Some(std.text.concat(home, "/.cache/bterm/shell-integration"))
+        return .Some(std.text.concat(home, "/.cache/xenoterm/shell-integration"))
     }
     .None
 }
@@ -467,7 +467,7 @@ priv fn bt_prepare_shell_env(
     login_shell: bool,
 ) -> (Vec<(str, str)>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let env: Vec<(str, str)> = [
-        ("TERM_PROGRAM", "BloodTerminal"),
+        ("TERM_PROGRAM", "Xenoterm"),
         ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
     ]
     if !enable_integration || command.len() > 0u64 || (std.os.target() is .Windows) {

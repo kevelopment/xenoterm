@@ -1468,7 +1468,7 @@ priv fn dm_run_single(parsed: DmArgs) -> u8
     needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, DmHostPostSys, BtConsoleHost, std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
 {
     if parsed.error is .Some(msg) {
-        bt_write_fatal_stderr(std.text.concat("bterm: ", std.text.concat(msg, "\n")))
+        bt_write_fatal_stderr(std.text.concat("xeno: ", std.text.concat(msg, "\n")))
         return 2u8
     }
     if parsed.show_help {
@@ -1480,7 +1480,7 @@ priv fn dm_run_single(parsed: DmArgs) -> u8
         match dm_resolve_auth_header(auth_env) {
             .Ok(v) => v,
             .Err(msg) => {
-                bt_write_fatal_stderr(std.text.concat("bterm: ", std.text.concat(msg, "\n")))
+                bt_write_fatal_stderr(std.text.concat("xeno: ", std.text.concat(msg, "\n")))
                 return 2u8
             }
         }
@@ -1510,7 +1510,7 @@ priv fn dm_run_single(parsed: DmArgs) -> u8
     let sh: ui.Window = ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, ui_theme, surface_mode)
     if !sh.is_open() {
         dm_zeroize_auth(move auth_header)
-        bt_write_fatal_stderr("bterm: failed to open window\n")
+        bt_write_fatal_stderr("xeno: failed to open window\n")
         return 1u8
     }
 
@@ -1544,7 +1544,7 @@ priv fn dm_run_single(parsed: DmArgs) -> u8
         .Ok(t) => move t,
         .Err(msg) => {
             sh.close()
-            bt_write_fatal_stderr("bterm: ${msg}\n")
+            bt_write_fatal_stderr("xeno: ${msg}\n")
             return 1u8
         }
     }
@@ -6795,7 +6795,7 @@ priv fn bt_run_headless_demo(
     now0: u64,
 ) -> u8 needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let .Some(win_id) = bt_open_window(mut app, mux, false, parsed.cols, parsed.rows, app.initial_cwd.clone(), "", true, now0) else {
-        dm_write_stderr("bterm: failed to open window\n")
+        dm_write_stderr("xeno: failed to open window\n")
         return 1u8
     }
     match parsed.headless_mode {
@@ -6861,7 +6861,7 @@ priv fn bt_run_app_inner(
     let first_id: u64 = match bt_open_window_result(mut app, mux, false, parsed.cols, parsed.rows, init_cwd, init_cmd, false, now0) {
         .Ok(id) => id,
         .Err(msg) => {
-            bt_write_fatal_stderr("bterm: ${msg}\n")
+            bt_write_fatal_stderr("xeno: ${msg}\n")
             return 1u8
         }
     }
@@ -7105,7 +7105,7 @@ priv fn dm_run(parsed: DmArgs) -> u8
     needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, DmHostPostSys, BtWinHostSys, BtConsoleHost, std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
 {
     if parsed.error is .Some(msg) {
-        bt_write_fatal_stderr(std.text.concat("bterm: ", std.text.concat(msg, "\n")))
+        bt_write_fatal_stderr(std.text.concat("xeno: ", std.text.concat(msg, "\n")))
         return 2u8
     }
     if parsed.show_help {

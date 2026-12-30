@@ -146,21 +146,21 @@ test "cio_default_config_path and cio_ghostty_config_path follow platform preced
             ("HOME", "/tmp/home-demo"),
         ]
         let from_xdg: Option<str> = provide { CiotEnv(xdg_vars) } { cio_default_config_path() }
-        assert from_xdg == .Some("/tmp/xdg-demo/bterm/config.toml")
+        assert from_xdg == .Some("/tmp/xdg-demo/xenoterm/config.toml")
 
         let home_vars: Vec<(str, str)> = [
             ("XDG_CONFIG_HOME", ""),
             ("HOME", "/tmp/home-demo"),
         ]
         let from_home: Option<str> = provide { CiotEnv(home_vars) } { cio_default_config_path() }
-        assert from_home == .Some("/tmp/home-demo/.config/bterm/config.toml")
+        assert from_home == .Some("/tmp/home-demo/.config/xenoterm/config.toml")
 
         let appdata_vars: Vec<(str, str)> = [
             ("APPDATA", "C:\\Users\\demo\\AppData\\Roaming"),
         ]
         let from_appdata: Option<str> = provide { CiotEnv(appdata_vars) } { cio_default_config_path() }
         let want_appdata: Option<str> = if std.os.target() is .Windows {
-            .Some("C:\\Users\\demo\\AppData\\Roaming\\bterm\\config.toml")
+            .Some("C:\\Users\\demo\\AppData\\Roaming\\xenoterm\\config.toml")
         } else {
             .None
         }
@@ -172,9 +172,9 @@ test "cio_default_config_path and cio_ghostty_config_path follow platform preced
         ]
         let from_both: Option<str> = provide { CiotEnv(both_vars) } { cio_default_config_path() }
         let want_both: Option<str> = if std.os.target() is .Windows {
-            .Some("C:\\Users\\demo\\AppData\\Roaming\\bterm\\config.toml")
+            .Some("C:\\Users\\demo\\AppData\\Roaming\\xenoterm\\config.toml")
         } else {
-            .Some("/tmp/home-demo/.config/bterm/config.toml")
+            .Some("/tmp/home-demo/.config/xenoterm/config.toml")
         }
         assert from_both == want_both
 

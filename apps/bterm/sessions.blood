@@ -1,6 +1,6 @@
 /// Conversation index for Claude Code, omp and pi (`namespace bterm`).
 ///
-/// `bterm --index-sessions` runs as a short-lived child process, so the memory it needs to read
+/// `xeno --index-sessions` runs as a short-lived child process, so the memory it needs to read
 /// large transcripts is returned to the system when it exits. It writes one tab-separated line per
 /// conversation to `sessions.tsv` and reuses the lines of files that have not changed. The app only
 /// holds the index while the search is open. Transcripts are never modified.
@@ -252,7 +252,7 @@ priv fn ss_parse_conv(line: str) -> Option<SsConv> {
 
 priv fn ss_index_dir() -> Option<str> needs { std.sys.Env } {
     let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
-    .Some(if std.os.target() is .MacOs { "${home}/Library/Caches/bterm" } else { "${home}/.cache/bterm" })
+    .Some(if std.os.target() is .MacOs { "${home}/Library/Caches/xenoterm" } else { "${home}/.cache/xenoterm" })
 }
 
 priv fn ss_index_path() -> Option<str> needs { std.sys.Env } {
@@ -329,7 +329,7 @@ priv fn ss_build(home: str, move previous: Vec<SsConv>) -> Vec<SsConv> needs { s
     out
 }
 
-/// Entry point of `bterm --index-sessions`.
+/// Entry point of `xeno --index-sessions`.
 priv fn ss_index_main() -> u8 needs { std.sys.Env, std.sys.Fs } {
     let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return 1 }
     let .Some(dir) = ss_index_dir() else { return 1 }

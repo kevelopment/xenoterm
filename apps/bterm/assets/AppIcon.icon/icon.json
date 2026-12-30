@@ -17,7 +17,7 @@
         {
           "glass": false,
           "image-name": "guillotine-steel.png",
-          "name": "Blood Terminal",
+          "name": "Xenoterm",
           "position": {
             "scale": 1.2427,
             "translation-in-points": [0, 0]
