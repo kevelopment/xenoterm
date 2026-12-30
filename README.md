@@ -9,6 +9,12 @@ needs you, and let idle agents sleep until you return. The command is `xeno`.
 
 Xenoterm is a fork of bterm, the terminal in [Blood](https://github.com/anomalyco/blood). It is experimental.
 
+## Demo
+
+![Four scenes: an agent asks for an answer and its tab is opened, an idle agent goes to sleep and another resumes with its unsent text, the launcher starts Claude Code in a new worktree, and a search finds a closed session and reopens it.](docs/demo.webp)
+
+Rendered by the app itself, with made-up projects and conversations.
+
 ## Screenshots
 
 The sidebar shows which agents are working, idle, asleep or waiting for you:
