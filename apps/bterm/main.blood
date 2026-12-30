@@ -78,6 +78,10 @@ priv extern service BtWinHostSys {
     fn key_label(key_code: u64) -> u64 = "blood_mac_key_label"
     @target(os: "macos")
     fn system_hotkey(key_code: u64, mods: u64) -> u64 = "blood_mac_system_hotkey"
+    @target(os: "macos")
+    fn show_menu(host: u64, wire: [u8], x16: i64, y16: i64, on_tick: Option<std.ffi.CFn<ui.LiveEventCAbi>>, ctx: u64) -> u64 = "blood_mac_show_menu"
+    @c_symbol("xeno_menu_tick")
+    fn menu_tick() -> std.ffi.CFn<ui.LiveEventCAbi>
 }
 
 @derive(Copy, Eq)
@@ -2125,6 +2129,8 @@ priv struct BtApp {
     priv keeps_tabs: bool = false,
     priv saved_tabs: str = "",
     priv drafts_ns: u64 = 0,
+    /// A right click whose menu opens once the current events are handled.
+    priv menu: Option<CmPress> = .None,
     inline_locals: Vec<BtInlineLocal>,
     ev_buf: buf<ui.engine.HostEvent>,
     rx_buf: std.bytes.Bytes,
@@ -3602,6 +3608,19 @@ priv fn bt_open_window_result(
     allow_cwd_fallback: bool,
     now_ns: u64,
 ) -> Result<u64, str> needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some((win_id, first_pane_id, initial_size)) = bt_push_window(mut app, is_quick, cols, rows, now_ns) else { return .Err("failed to open window") }
+    if bt_spawn_pane(mut app, win_id, first_pane_id, initial_size, cwd, cmd, allow_cwd_fallback, mux, now_ns) is .Err(msg) {
+        let prev_sync: bool = app.hotkey_needs_sync
+        bt_close_window_force(mut app, win_id, mux)
+        app.hotkey_needs_sync = prev_sync
+        return .Err(msg)
+    }
+    bt_finish_window(mut app, win_id, mux, now_ns)
+    .Ok(win_id)
+}
+
+/// Opens a window whose one tab has no pane entry yet. Returns that pane and its size.
+priv fn bt_push_window(mut app: BtApp, is_quick: bool, cols: u64, rows: u64, now_ns: u64) -> Option<(u64, PaneId, vt.GridSize)> needs { ui.WindowHost } {
     let (theme, _, is_dark) = bt_resolve_active_theme(app.cfg, app.theme_override, app.system_dark)
     let top_inset: f32 = if is_quick { 0.0 } else { dm_top_inset_pt(app.platform, app.is_headless) }
     let caption_right_inset: f32 = if !is_quick && !app.is_headless && (std.os.target() is .Windows) {
@@ -3625,7 +3644,7 @@ priv fn bt_open_window_result(
     let surface_mode: ui.SurfaceMode = bt_window_surface_mode(app.is_headless, is_quick, std.os.target() is .Windows, init_bar_h)
     let sh: ui.Window = ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, bt_ui_theme_for(is_dark), surface_mode)
     if !sh.is_open() {
-        return .Err("failed to open window")
+        return .None
     }
     let (ws, first_pane_id) = ly_workspace_new()
     let win_id: u64 = app.next_win_id
@@ -3699,13 +3718,13 @@ priv fn bt_open_window_result(
     let pane_h: f32 = std.f32.max(1.0, win.model.win_h - bt_chrome_bar_height(win.model))
     let initial_size: vt.GridSize = metrics.grid_for(bt_ws_bounds(win.model).w, pane_h)
     app.wins.push(move win)
-    if bt_spawn_pane(mut app, win_id, first_pane_id, initial_size, cwd, cmd, allow_cwd_fallback, mux, now_ns) is .Err(msg) {
-        let prev_sync: bool = app.hotkey_needs_sync
-        bt_close_window_force(mut app, win_id, mux)
-        app.hotkey_needs_sync = prev_sync
-        return .Err(msg)
-    }
+    .Some((win_id, first_pane_id, initial_size))
+}
+
+priv fn bt_finish_window(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let is_quick: bool = false
     if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+        is_quick = app.wins[wi].model.is_quick
         if !app.is_headless && !is_quick && !app.wins[wi].pending_show {
             app.wins[wi].sh.set_visible(true)
             app.wins[wi].visible = true
@@ -3716,7 +3735,6 @@ priv fn bt_open_window_result(
     }
     bt_sync_mux_hosts(app, mux, 0u64)
     bt_sync_window_layout(mut app, win_id, mux, now_ns, app.is_headless)
-    .Ok(win_id)
 }
 
 priv fn bt_close_window_force(
@@ -3915,7 +3933,7 @@ priv fn confirm_alert_for(kind: BtConfirmKind, running_count: u64, title: str) -
     // matching native macOS terminals (AppKit strips Return when hasDestructiveAction is set).
     let action: ui.Alert.Action = match kind {
         .ImportGhostty => .Destructive,
-        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .CloseLastTab | .QuitApp | .ClipboardWrite => .Default,
+        .ClosePane(_) | .CloseTab(_) | .CloseTabs { .. } | .CloseWindow | .CloseLastTab | .QuitApp | .ClipboardWrite => .Default,
     }
     ui.Alert {
         title: confirm_heading(kind),
@@ -5045,6 +5063,11 @@ priv fn bt_exec_action(
                 }
             }
         }
+        .MoveTabToWindow => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                cm_move_to_window(mut app, win_id, app.wins[wi].model.ws.active, mux, now_ns)
+            }
+        }
         .SplitRight => bt_exec_split(mut app, win_id, SplitDir.Horizontal, mux, now_ns),
         .SplitDown => bt_exec_split(mut app, win_id, SplitDir.Vertical, mux, now_ns),
         .FocusLeft => {
@@ -5581,6 +5604,7 @@ priv fn bt_handle_msg(
                             }
                         }
                     }
+                    .CloseTabs { keep, after } => cm_close_tabs(mut app, win_id, keep, after, mux, now_ns),
                     .CloseWindow | .CloseLastTab => {
                         ag_save_last(mut app)
                         bt_close_window_force(mut app, win_id, mux)
@@ -5623,7 +5647,7 @@ priv fn bt_handle_msg(
                         .ClipboardWrite => {
                             app.wins[wi].pending_clipboard = ""
                         }
-                        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .CloseLastTab | .QuitApp => {}
+                        .ClosePane(_) | .CloseTab(_) | .CloseTabs { .. } | .CloseWindow | .CloseLastTab | .QuitApp => {}
                     }
                 }
                 app.wins[wi].model.dirty = true
@@ -5879,7 +5903,7 @@ priv fn bt_rename_event(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, im
     // Shortcuts for tabs and windows save the name first. The rest would act on the terminal behind the field.
     if km_match_event_full(app.keymap, ev, app.platform) is .Matched(action) {
         match action {
-            .NewTab | .CloseTab | .ClosePane | .NextTab | .PrevTab | .SelectTab(_) | .MoveTabLeft | .MoveTabRight | .NewWindow | .CloseWindow
+            .NewTab | .CloseTab | .ClosePane | .NextTab | .PrevTab | .SelectTab(_) | .MoveTabLeft | .MoveTabRight | .MoveTabToWindow | .NewWindow | .CloseWindow
             | .QuitApp | .ToggleSidebar | .SearchConversations | .OpenLauncher | .OpenPalette | .OpenSettings | .NextWaiting => {
                 bt_finish_rename(mut app.wins[wi], true)
                 bt_exec_action(mut app, win_id, action, mux, now_ns)
@@ -6425,6 +6449,7 @@ priv fn bt_handle_host_event(
             if (app.wins[wi].pane_buttons_down & btn_bit) != 0u8 {
                 bt_clear_win_pointer_state(mut app.wins[wi])
             }
+            if cm_press_tab(mut app, wi, ev, px, py) { return true }
             if !is_left {
                 app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down | btn_bit
                 return true
@@ -6470,6 +6495,7 @@ priv fn bt_handle_host_event(
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
+            if cm_press_pane(mut app, win_id, pr.pane, ev, px, py) { return true }
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
                 if cur_active != .Some(pr.pane) && (app.wins[wi2].pane_buttons_down != 0u8 || (app.wins[wi2].pane_capture_id is .Some(_))) {
                     bt_clear_win_pointer_state(mut app.wins[wi2])
@@ -7328,6 +7354,7 @@ priv fn bt_run_app_inner(
                 }
             }
         }
+        cm_show(mut app, mux, ev_now_ns)
         bt_reconcile_hotkey_and_liveness(mut app, mux, ev_now_ns)
         if app.quitting || app.wins.len() == 0u64 {
             break

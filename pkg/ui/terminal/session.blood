@@ -711,6 +711,36 @@ pub fn PaneState.clear_scrollback(mut state: PaneState) {
     se_request_snapshot(mut state)
 }
 
+/// Selects everything on the current screen and in its scrollback, up to the last line with text.
+pub fn PaneState.select_all(mut state: PaneState) {
+    if state.has_pending_snapshot() { state.flush_snapshot() }
+    let cols = state.term.cols()
+    let last = state.term.total_rows()
+    if cols == 0 || last == 0 { return }
+    let before = state.term.selection()
+    while last > 0 {
+        let row = last - 1
+        state.term.set_selection(vt.Selection { anchor: vt.AbsPoint.new(row, 0), focus: vt.AbsPoint.new(row, cols - 1), kind: .Char })
+        if !state.term.selected_text().trim().is_empty() { break }
+        last = row
+    }
+    if last == 0 {
+        match before { .Some(sel) => state.term.set_selection(sel), .None => state.term.clear_selection() }
+        return
+    }
+    let sel = vt.Selection { anchor: vt.AbsPoint.new(0, 0), focus: vt.AbsPoint.new(last - 1, cols - 1), kind: .Char }
+    state.term.set_selection(sel)
+    state.selection = .Some(sel)
+    state.selection_from_hold = false
+    state.held_sel_row_ids = .None
+    state.held_anchor_row_id = .None
+    se_sync_sel_line_range(mut state, false)
+    se_sync_published_selection_text(mut state)
+    if state.sync_hold_since_ns is .Some(_) { se_snapshot_pre_hold_selection(mut state) }
+    state.dirty = true
+    se_request_snapshot(mut state)
+}
+
 priv fn se_pack_ri_key(row_idx: u64, col: u64) -> u64 {
     (row_idx << 32u64) | (col & 0xFFFFFFFFu64)
 }
@@ -890,12 +920,16 @@ priv fn se_extract_term_html(term: vt.Terminal, sel: vt.Selection, palette: vt.P
     }
 }
 
+priv const se_EAGER_SELECTION_ROWS: u64 = 500
+
 priv fn se_sync_published_selection_text(mut state: PaneState) {
     state.published_selection_html = .None
     state.held_anchor_row_id = .None
     match state.selection {
-        .Some(_) => {
-            state.published_selection_text = .Some(state.term.selected_text())
+        .Some(sel) => {
+            // This runs after every output. A hold reads the text of a long selection when it starts.
+            let (from, to) = sel.ordered()
+            state.published_selection_text = if to.abs_row - from.abs_row > se_EAGER_SELECTION_ROWS { .None } else { .Some(state.term.selected_text()) }
         }
         .None => {
             state.published_selection_text = .None

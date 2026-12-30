@@ -43,6 +43,8 @@ Package {
             "blood_mac_capture_keys",
             "blood_mac_key_label",
             "blood_mac_system_hotkey",
+            "blood_mac_show_menu",
+            "xeno_menu_tick",
         ]
         windows: Link {
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]

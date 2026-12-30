@@ -3336,3 +3336,32 @@ test "snap_row_text_and_cols keeps a pinned glyph at col 1 after non-joining VS1
         assert rn_cluster_width(want, 0, e_at, 0, 0, .Unicode, empty) == 1
     }
 }
+
+test "PaneState.select_all covers the scrollback, stops at the last text and ignores an empty screen" {
+    let s = PaneState.new(4, 20, .Dark)
+    s.select_all()
+    assert s.selection is .None && s.term.selection() is .None
+    let actions: Vec<PaneAction> = []
+    for i in 0..10 { s.feed("line ${i}\r\n", 0, mut actions) }
+    s.term.scroll(vt.ScrollTarget.Top)
+    s.select_all()
+    let text = s.term.selected_text()
+    assert text.starts_with("line 0\n") && text.trim_end() == text && text.ends_with("line 9")
+    assert s.selection == s.term.selection()
+    s.handle_input(.Copy, 0, mut actions)
+    assert actions.len() == 1 && actions[0] is .CopyText(_)
+}
+
+test "a long selection copies in full, also when it was made before or during a DEC 2026 hold" {
+    for held_first in [false, true] {
+        let s = PaneState.new(4, 20, .Dark)
+        let actions: Vec<PaneAction> = []
+        for i in 0..700 { s.feed("line ${i}\r\n", 0, mut actions) }
+        if held_first { s.feed("\x1b[?2026h", 1, mut actions); s.select_all() } else { s.select_all(); s.feed("\x1b[?2026h", 1, mut actions) }
+        s.feed("later", 2, mut actions)
+        actions.clear()
+        s.handle_input(.Copy, 3, mut actions)
+        let .CopyText(text) = actions[0] else { assert false; return }
+        assert text.starts_with("line 0\n") && text.contains("line 698\nline 699")
+    }
+}

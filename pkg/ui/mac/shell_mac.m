@@ -2180,6 +2180,92 @@ uint64_t blood_mac_take_drop(uint64_t host, uint8_t *out, uint64_t cap) {
     }
 }
 
+@interface UiMenuPick : NSObject
+@property (nonatomic) uint32_t chosen;
+- (void)pick:(NSMenuItem *)item;
+@end
+
+@implementation UiMenuPick
+- (void)pick:(NSMenuItem *)item { self.chosen = (uint32_t)item.tag; }
+@end
+
+// Builds a menu from the flat `ui.Menu` wire format in `pkg/ui/menu.blood`. Returns nil for malformed
+// input and for submenus.
+static NSMenu *menu_from_wire(const uint8_t *w, uint64_t len, UiMenuPick *pick) {
+    if (!w || len < 1u || len > 138241u || w[0] != 1u) return nil;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    uint64_t at = 1u;
+    while (at < len) {
+        uint8_t tag = w[at++];
+        if (tag == 2u) {
+            [menu addItem:NSMenuItem.separatorItem];
+            continue;
+        }
+        if (tag != 1u || len - at < 7u) return nil;
+        uint8_t flags = w[at];
+        uint32_t item_id = (uint32_t)w[at + 1] | (uint32_t)w[at + 2] << 8 | (uint32_t)w[at + 3] << 16 | (uint32_t)w[at + 4] << 24;
+        uint64_t n = (uint64_t)w[at + 5] | (uint64_t)w[at + 6] << 8;
+        at += 7u;
+        uint64_t key_len = (flags & 4u) ? 6u : 0u;
+        if (item_id == 0u || n > len - at || key_len > len - at - n) return nil;
+        NSString *label = [[NSString alloc] initWithBytes:w + at length:n encoding:NSUTF8StringEncoding];
+        if (!label) return nil;
+        at += n;
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:label action:@selector(pick:) keyEquivalent:@""];
+        item.target = pick;
+        item.tag = (NSInteger)item_id;
+        item.enabled = (flags & 1u) != 0u;
+        item.state = (flags & 2u) ? NSControlStateValueOn : NSControlStateValueOff;
+        if (key_len) {
+            uint32_t key = (uint32_t)w[at] | (uint32_t)w[at + 1] << 8 | (uint32_t)w[at + 2] << 16 | (uint32_t)w[at + 3] << 24;
+            uint32_t mods = (uint32_t)w[at + 4] | (uint32_t)w[at + 5] << 8;
+            at += key_len;
+            unichar ch = key == 127u ? NSBackspaceCharacter : (unichar)key;
+            if (key > 0u && key <= 0xFFFFu) item.keyEquivalent = [NSString stringWithCharacters:&ch length:1];
+            NSEventModifierFlags mask = 0;
+            if (mods & 1u) mask |= NSEventModifierFlagShift;
+            if (mods & 2u) mask |= NSEventModifierFlagOption;
+            if (mods & 4u) mask |= NSEventModifierFlagControl;
+            if (mods & 8u) mask |= NSEventModifierFlagCommand;
+            item.keyEquivalentModifierMask = mask;
+        }
+        [menu addItem:item];
+    }
+    return menu;
+}
+
+/// Opens a context menu at a point of the window in 1/16 logical points and returns the id of the chosen
+/// item, or 0. AppKit tracks menus modally, so this returns only once the menu is closed. `on_tick` runs
+/// about 60 times a second until then, on the same thread.
+uint64_t blood_mac_show_menu(uint64_t host, const uint8_t *wire, uint64_t len, int64_t x16, int64_t y16,
+                             UiLiveEventFn on_tick, uint64_t ctx) {
+    if (!NSThread.isMainThread || tl_live_poll.in_callback) return 0;
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->metal_view || !s->window) return 0;
+    @autoreleasepool {
+        UiMenuPick *pick = [UiMenuPick new];
+        NSMenu *menu = menu_from_wire(wire, len, pick);
+        if (!menu || menu.numberOfItems == 0) return 0;
+        NSTimer *timer = nil;
+        if (on_tick) {
+            timer = [NSTimer timerWithTimeInterval:1.0 / 60.0 repeats:YES block:^(NSTimer *t) {
+                (void)t;
+                HostEvent ev = { .kind = 1u, .t_ns = shell_now_ns(s) };
+                (void)on_tick(host, &ev, ctx);
+            }];
+            [NSRunLoop.currentRunLoop addTimer:timer forMode:NSEventTrackingRunLoopMode];
+        }
+        double scale = s->ui_scale > 0.0f ? (double)s->ui_scale : 1.0;
+        NSPoint at = NSMakePoint((double)x16 / 16.0 * scale, (double)y16 / 16.0 * scale);
+        [menu popUpMenuPositioningItem:nil atLocation:at inView:s->metal_view];
+        [timer invalidate];
+        // The menu took the release of the button that opened it.
+        shell_clear_pointer_latch(s);
+        return pick.chosen;
+    }
+}
+
 typedef struct {
     uint32_t mods;
     uint32_t live_delivered;

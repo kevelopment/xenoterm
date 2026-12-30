@@ -17,6 +17,7 @@ priv enum BtAction {
     SelectTab(u64),
     MoveTabLeft,
     MoveTabRight,
+    MoveTabToWindow,
     SplitRight,
     SplitDown,
     FocusLeft,
@@ -153,7 +154,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 52] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 53] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -173,6 +174,7 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 52] = [
     (BtAction.SelectTab(8u64), "goto_tab:9"),
     (BtAction.MoveTabLeft, "move_tab:-1"),
     (BtAction.MoveTabRight, "move_tab:1"),
+    (BtAction.MoveTabToWindow, "move_tab_to_new_window"),
     (BtAction.SplitRight, "new_split:right"),
     (BtAction.SplitDown, "new_split:down"),
     (BtAction.FocusLeft, "goto_split:left"),
@@ -689,6 +691,7 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .SelectTab(_)
         | .MoveTabLeft
         | .MoveTabRight
+        | .MoveTabToWindow
         | .SplitRight
         | .SplitDown
         | .EqualizeSplits
@@ -1052,7 +1055,7 @@ priv fn km_palette_entries_for(
     km: BtKeymap,
 ) -> Vec<BtPaletteEntry> {
     let bindings = km.bindings.view_of()
-    let out: Vec<BtPaletteEntry> = Vec.with_capacity(40 + BT_THEME_NAMES.len())
+    let out: Vec<BtPaletteEntry> = Vec.with_capacity(41 + BT_THEME_NAMES.len())
 
     km_push_palette_cmd(mut out, bindings, platform, "New Tab", "Tabs", .NewTab)
     km_push_palette_cmd(mut out, bindings, platform, "Close Tab", "Tabs", .CloseTab)
@@ -1060,6 +1063,7 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Previous Tab", "Tabs", .PrevTab)
     km_push_palette_cmd(mut out, bindings, platform, "Move Tab Left", "Tabs", .MoveTabLeft)
     km_push_palette_cmd(mut out, bindings, platform, "Move Tab Right", "Tabs", .MoveTabRight)
+    km_push_palette_cmd(mut out, bindings, platform, "Move Tab to New Window", "Tabs", .MoveTabToWindow)
     km_push_palette_cmd(mut out, bindings, platform, "Rename Tab", "Tabs", .RenameTab)
 
     km_push_palette_cmd(mut out, bindings, platform, "Launcher", "Agents", .OpenLauncher)

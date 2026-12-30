@@ -212,6 +212,7 @@ priv fn bt_action_name(action: BtAction) -> Option<str> {
         },
         .MoveTabLeft => BtAction.MoveTabLeft,
         .MoveTabRight => BtAction.MoveTabRight,
+        .MoveTabToWindow => BtAction.MoveTabToWindow,
         .SplitRight => BtAction.SplitRight,
         .SplitDown => BtAction.SplitDown,
         .FocusLeft => BtAction.FocusLeft,

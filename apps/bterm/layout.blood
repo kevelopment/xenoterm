@@ -678,6 +678,32 @@ priv fn ly_close_pane(mut ws: LyWorkspace, pane: PaneId) -> bool {
     true
 }
 
+priv fn ly_new_id(moved: [(PaneId, PaneId)], pane: PaneId) -> PaneId {
+    for pair in moved { if pair.0 == pane { return pair.1 } }
+    pane
+}
+
+/// Puts `tab`, taken from another window, in place of the only tab of a new one. Its panes and splits
+/// get ids of this workspace. Returns the old and new id of every pane.
+priv fn ly_adopt_tab(mut ws: LyWorkspace, move tab: LyTab) -> Vec<(PaneId, PaneId)> {
+    let moved: Vec<(PaneId, PaneId)> = []
+    for old in ly_tab_panes(tab) { moved.push((old, ly_alloc_pane(mut ws))) }
+    for i in 0..tab.nodes.len() {
+        tab.nodes[i] = match tab.nodes[i] {
+            .Leaf { pane } => .Leaf { pane: ly_new_id(moved.view_of(), pane) },
+            .Split { dir, ratio, first, second, .. } => .Split { id: ly_alloc_split(mut ws), dir, ratio, first, second },
+        }
+    }
+    tab.id = ly_alloc_tab(mut ws)
+    tab.focused = ly_new_id(moved.view_of(), tab.focused)
+    if tab.zoomed is .Some(pane) { tab.zoomed = .Some(ly_new_id(moved.view_of(), pane)) }
+    tab.unread = false
+    tab.mru_seq = ly_alloc_seq(mut ws)
+    ws.tabs = [move tab]
+    ws.active = 0
+    moved
+}
+
 priv fn ly_close_tab(mut ws: LyWorkspace, idx: u64) -> Vec<PaneId> {
     let removed: Option<LyTab> = ly_remove_tab_and_select_mru(mut ws, idx)
     match removed {

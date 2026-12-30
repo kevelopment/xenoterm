@@ -152,6 +152,8 @@ priv enum BtSettingsTab {
 priv enum BtConfirmKind {
     ClosePane(u64),
     CloseTab(u64),
+    /// The tabs around the one with raw id `keep`: all others, or only those after it.
+    CloseTabs { keep: u64, after: bool },
     CloseWindow,
     /// Closing the last pane or tab of a window, which closes the window too.
     CloseLastTab,
@@ -1916,6 +1918,7 @@ priv fn ch_command_symbol(action: BtAction) -> str {
         .PrevTab => "chevron.left",
         .MoveTabLeft => "arrow.left.to.line",
         .MoveTabRight => "arrow.right.to.line",
+        .MoveTabToWindow => "macwindow.on.rectangle",
         .SelectTab(_) => "rectangle.stack",
         .SplitRight => "rectangle.split.2x1",
         .SplitDown => "rectangle.split.1x2",
@@ -3564,6 +3567,10 @@ priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -
             let preview = ch_truncate_utf8(clean, 96u64)
             "A terminal program wants to copy this text to your clipboard: “${preview}”"
         }
+        .CloseTabs { .. } => {
+            let sessions = if running_count == 1 { "the running session" } else { "${running_count} running sessions" }
+            "This will close ${clean} and end ${sessions}."
+        }
         .ClosePane(_) | .CloseTab(_) | .CloseWindow | .CloseLastTab | .QuitApp => {
             let name = ch_truncate_utf8(clean, CH_TAB_LABEL_CHARS)
             let location = if name.is_empty() { "" } else { " in “${name}”" }
@@ -3609,6 +3616,7 @@ priv fn confirm_heading(kind: BtConfirmKind) -> str {
     match kind {
         .ClosePane(_) => "Close pane?",
         .CloseTab(_) => "Close tab?",
+        .CloseTabs { .. } => "Close tabs?",
         .CloseWindow | .CloseLastTab => "Close window?",
         .QuitApp => "Quit Xenoterm?",
         .ImportGhostty => "Replace existing config?",
@@ -3619,7 +3627,7 @@ priv fn confirm_heading(kind: BtConfirmKind) -> str {
 /// The setting that "Remember this choice" turns off, for the dialogs that offer it.
 priv fn confirm_remember_key(kind: BtConfirmKind) -> Option<str> {
     match kind {
-        .ClosePane(_) | .CloseTab(_) | .CloseLastTab => .Some("confirm_close_tab"),
+        .ClosePane(_) | .CloseTab(_) | .CloseTabs { .. } | .CloseLastTab => .Some("confirm_close_tab"),
         .CloseWindow | .QuitApp => .Some("confirm_quit"),
         .ImportGhostty | .ClipboardWrite => .None,
     }
@@ -3628,7 +3636,7 @@ priv fn confirm_remember_key(kind: BtConfirmKind) -> Option<str> {
 priv fn confirm_action(kind: BtConfirmKind) -> (str, ConfirmRole) {
     match kind {
         .QuitApp => ("Quit", .Destroy),
-        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .CloseLastTab => ("Close", .Destroy),
+        .ClosePane(_) | .CloseTab(_) | .CloseTabs { .. } | .CloseWindow | .CloseLastTab => ("Close", .Destroy),
         .ImportGhostty => ("Replace", .Proceed),
         .ClipboardWrite => ("Allow", .Proceed),
     }

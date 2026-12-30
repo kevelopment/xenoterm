@@ -1,0 +1,463 @@
+/// The right-click menus of tabs and terminals, and moving a tab to a new window (`namespace bterm`).
+/// `main.blood` reports the press and calls `cm_show` once the events of that turn are handled. The menu
+/// itself is AppKit's, so only macOS has one.
+namespace bterm
+
+/// What was right-clicked, by raw id because tabs can move or close while the menu is open.
+@derive(Copy, Eq, Show)
+priv enum CmTarget { Tab(u64), Pane(u64) }
+
+/// A right click at a point of the window.
+@derive(Copy)
+priv struct CmPress { win_id: u64, target: CmTarget, x: f32, y: f32 }
+
+@derive(Copy, Eq, Show)
+priv enum CmPick {
+    NewTab, Rename, ResetName, SplitRight, SplitDown, MoveToWindow, MoveBack, MoveForward, Duplicate, CopyFolder, RevealFolder,
+    Sleep, Wake, CloseTab, CloseOthers, CloseAfter,
+    OpenLink, CopyLink, Copy, Paste, SelectAll, Find, ClearScrollback, ClosePane,
+}
+
+priv fn cm_tab_at(win: BtWin, x: f32, y: f32) -> Option<u64> {
+    let m = win.model
+    let root = ui.key("bt_root")
+    let list = if x < bt_sidebar_w(m) {
+        root.child("bt_sidebar").child("body").child("rows")
+    } else if bt_sidebar_w(m) > 0.0 {
+        return .None
+    } else if m.ws.tabs.len() == 1 {
+        // The bar shows the title of a lone tab.
+        return if y < bt_chrome_bar_height(m) { .Some(0) } else { .None }
+    } else {
+        root.child("bt_main").child("bt_bar_wrap").child("bt_bar").child("bt_tabs")
+    }
+    for i in 0..m.ws.tabs.len() {
+        let .Some(r) = win.scene.rect_of(list.index(i)) else { continue }
+        if x >= r.x && x < r.right() && y >= r.y && y < r.bottom() { return .Some(i) }
+    }
+    .None
+}
+
+/// Notes a right click, or a Control click, on a tab.
+priv fn cm_press_tab(mut app: BtApp, wi: u64, ev: ui.engine.HostEvent, x: f32, y: f32) -> bool {
+    let button = ui.engine.button_from_mods(ev.mods)
+    let ctrl = ui.terminal.mods_from_host_for(ev.mods, app.platform).ctrl
+    if !(app.platform is .MacOs) || !(button is .Right || button is .Left && ctrl) { return false }
+    let .Some(i) = cm_tab_at(app.wins[wi], x, y) else { return false }
+    let m = app.wins[wi].model
+    app.menu = .Some(CmPress { win_id: m.win_id, target: .Tab(ly_tab_raw(m.ws.tabs[i].id)), x, y })
+    // A release that arrives before the menu opens reaches nothing.
+    app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down | bt_button_bit(ev.mods)
+    true
+}
+
+/// Notes a right click on a terminal, unless its program wants the mouse. Shift keeps it from the program.
+priv fn cm_press_pane(mut app: BtApp, win_id: u64, pane: PaneId, ev: ui.engine.HostEvent, x: f32, y: f32) -> bool {
+    if !(app.platform is .MacOs) || !(ui.engine.button_from_mods(ev.mods) is .Right) { return false }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return false }
+    let shift = ui.terminal.mods_from_host_for(ev.mods | app.wins[wi].tracker.tracked_mods, app.platform).shift
+    let state = app.wins[wi].model.panes[pi].state
+    if !(state.term.modes().mouse_tracking is .None) && !shift || (state.overlay is .SafePaste(_)) { return false }
+    app.menu = .Some(CmPress { win_id, target: .Pane(ly_pane_raw(pane)), x, y })
+    app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down | bt_button_bit(ev.mods)
+    true
+}
+
+priv fn cm_add(mut menu: ui.Menu<CmPick>, km: BtKeymap, label: str, pick: CmPick, action: BtAction, on: bool) {
+    menu.item(label, pick)
+    menu.enabled(on)
+    if action == .Unbound { return }
+    for b in km.bindings.view_of() {
+        if b.action != action { continue }
+        menu.key(ui.KeyChord {
+            key_code: b.chord.key.to_u32(),
+            mods: ui.mods_to_bits(ui.Mods { cmd: b.chord.super_key, shift: b.chord.shift, opt: b.chord.alt, ctrl: b.chord.ctrl }),
+        })
+        return
+    }
+}
+
+/// Whether `text` can go on the clipboard as one line.
+priv fn cm_is_line(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return false } }
+    !text.is_empty()
+}
+
+priv fn cm_tab_menu(m: BtWinModel, i: u64, km: BtKeymap) -> ui.Menu<CmPick> {
+    let menu = ui.Menu.new<CmPick>()
+    let tab = m.ws.tabs[i]
+    let n = m.ws.tabs.len()
+    let side = bt_sidebar_w(m) > 0.0
+    let room = n < LY_MAX_TABS
+    let splits = ly_pane_count(tab) < LY_MAX_PANES_PER_TAB
+    let folder = cm_is_line(sb_tab_cwd(m, tab))
+    let remote = if bt_find_pane_idx(m.panes.view_of(), tab.focused) is .Some(pi) { m.panes[pi].is_remote } else { false }
+    cm_add(mut menu, km, "New Tab", .NewTab, .NewTab, room)
+    cm_add(mut menu, km, "Duplicate Tab", .Duplicate, .Unbound, room)
+    menu.line()
+    cm_add(mut menu, km, "Rename Tab…", .Rename, .RenameTab, !(rn_spot(m) is .None))
+    if tab.title is .Some(_) { cm_add(mut menu, km, "Reset Name", .ResetName, .Unbound, true) }
+    menu.line()
+    cm_add(mut menu, km, "Split Right", .SplitRight, .SplitRight, splits)
+    cm_add(mut menu, km, "Split Down", .SplitDown, .SplitDown, splits)
+    menu.line()
+    cm_add(mut menu, km, "Move to New Window", .MoveToWindow, .MoveTabToWindow, n > 1)
+    cm_add(mut menu, km, if side { "Move Up" } else { "Move Left" }, .MoveBack, .MoveTabLeft, i > 0)
+    cm_add(mut menu, km, if side { "Move Down" } else { "Move Right" }, .MoveForward, .MoveTabRight, i + 1 < n)
+    menu.line()
+    cm_add(mut menu, km, "Copy Working Directory", .CopyFolder, .Unbound, folder)
+    cm_add(mut menu, km, "Reveal in Finder", .RevealFolder, .Unbound, folder && !remote)
+    if !sb_agent(m, i).is_empty() {
+        menu.line()
+        if sb_tab_state(m, i) == .Asleep {
+            cm_add(mut menu, km, "Wake Agent", .Wake, .SleepTab, true)
+        } else {
+            cm_add(mut menu, km, "Put Agent to Sleep", .Sleep, .SleepTab, true)
+        }
+    }
+    menu.line()
+    cm_add(mut menu, km, "Close Tab", .CloseTab, .CloseTab, true)
+    cm_add(mut menu, km, "Close Other Tabs", .CloseOthers, .Unbound, n > 1)
+    cm_add(mut menu, km, if side { "Close Tabs Below" } else { "Close Tabs to the Right" }, .CloseAfter, .Unbound, i + 1 < n)
+    menu
+}
+
+priv fn cm_link_text(link: ui.terminal.LinkTarget) -> str {
+    match link { .Url(uri) => uri.clone(), .File { path, .. } => path.clone() }
+}
+
+priv fn cm_pane_menu(p: BtPaneEntry, tab: LyTab, link: Option<ui.terminal.LinkTarget>, km: BtKeymap) -> ui.Menu<CmPick> {
+    let menu = ui.Menu.new<CmPick>()
+    if link is .Some(target) {
+        let plain = cm_is_line(cm_link_text(target))
+        match target {
+            .Url(uri) => {
+                cm_add(mut menu, km, "Open Link", .OpenLink, .Unbound, ui.terminal.is_safe_uri_scheme(uri))
+                cm_add(mut menu, km, "Copy Link", .CopyLink, .Unbound, plain)
+            }
+            .File { .. } => {
+                cm_add(mut menu, km, "Reveal in Finder", .OpenLink, .Unbound, !p.is_remote)
+                cm_add(mut menu, km, "Copy Path", .CopyLink, .Unbound, plain)
+            }
+        }
+        menu.line()
+    }
+    let splits = ly_pane_count(tab) < LY_MAX_PANES_PER_TAB
+    cm_add(mut menu, km, "Copy", .Copy, .Copy, p.state.selection is .Some(_))
+    cm_add(mut menu, km, "Paste", .Paste, .Paste, true)
+    cm_add(mut menu, km, "Select All", .SelectAll, .Unbound, true)
+    menu.line()
+    cm_add(mut menu, km, "Find…", .Find, .OpenFind, true)
+    cm_add(mut menu, km, "Clear Scrollback", .ClearScrollback, .ClearScrollback, true)
+    menu.line()
+    cm_add(mut menu, km, "Split Right", .SplitRight, .SplitRight, splits)
+    cm_add(mut menu, km, "Split Down", .SplitDown, .SplitDown, splits)
+    menu.line()
+    cm_add(mut menu, km, "Close Pane", .ClosePane, .ClosePane, true)
+    menu
+}
+
+/// The link under a point of the window. It counts as a move with Shift held, which no program sees.
+priv fn cm_link_at(mut win: BtWin, pi: u64, x: f32, y: f32, now_ns: u64) -> Option<ui.terminal.LinkTarget> {
+    let rect = bt_pane_rect_for(win.model, win.model.panes[pi].id)
+    let (px, py) = (x - rect.x, y - rect.y)
+    let state = win.model.panes[pi].state
+    let (col, row) = state.metrics.hit_cell(px, py, state.term.size())
+    let none: Vec<ui.terminal.PaneAction> = []
+    win.model.panes[pi].state.handle_input(.PointerMove { col, row, x_pt: px, y_pt: py, mods: vt.KeyMods { shift: true } }, now_ns, mut none)
+    match win.model.panes[pi].state.hover { .Some(h) => .Some(h.target.clone()), .None => .None }
+}
+
+/// Opens the menu of the last right click and runs what was chosen.
+priv fn cm_show(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, BtWinHostSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(press) = app.menu else { return }
+    app.menu = .None
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), press.win_id) else { return }
+    if app.quitting || !(app.wins[wi].model.overlay is .None) { return }
+    let link: Option<ui.terminal.LinkTarget> = .None
+    let menu: ui.Menu<CmPick> = match press.target {
+        .Tab(raw) => {
+            let .Some(i) = bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) else { return }
+            cm_tab_menu(app.wins[wi].model, i, app.keymap)
+        }
+        .Pane(raw) => {
+            let .Some(pane) = bt_find_pane_by_raw(app.wins[wi].model.panes.view_of(), raw) else { return }
+            let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+            let .Some(at) = ly_find_pane(app.wins[wi].model.ws, pane) else { return }
+            link = cm_link_at(mut app.wins[wi], pi, press.x, press.y, now_ns)
+            cm_pane_menu(app.wins[wi].model.panes[pi], app.wins[wi].model.ws.tabs[at.tab_idx], link, app.keymap)
+        }
+    }
+    let wire = menu.encode_bytes()
+    let id = cm_show_native(mut app, app.wins[wi].sh.host_handle(), wire.view_of(), press.x, press.y, mux, now_ns)
+    let after_ns = std.sys.Clock.now()
+    // The menu took the release of every button, key and modifier that was down or that closed it.
+    bt_hold_keys(mut app, [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_ESCAPE, ui.engine.HOST_KEY_SPACE])
+    if bt_find_win_idx(app.wins.view_of(), press.win_id) is .Some(i) {
+        app.wins[i].tracker = ui.terminal.InputTracker.new()
+        app.wins[i].chrome_buttons_down = 0
+    }
+    if menu.take(id.to_u32()) is .Some(pick) { cm_run(mut app, press.win_id, press.target, pick, link, mux, after_ns) }
+}
+
+/// Runs a menu item on what was clicked. Nothing happens if that is gone, or if a dialog came up meanwhile.
+priv fn cm_run(mut app: BtApp, win_id: u64, target: CmTarget, pick: CmPick, link: Option<ui.terminal.LinkTarget>, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if !(app.wins[wi].model.overlay is .None) { return }
+    match target {
+        .Tab(raw) => if bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) is .Some(i) { cm_run_tab(mut app, wi, i, pick, mux, now_ns) },
+        .Pane(raw) => if bt_find_pane_by_raw(app.wins[wi].model.panes.view_of(), raw) is .Some(pane) { cm_run_pane(mut app, wi, pane, pick, link, mux, now_ns) },
+    }
+}
+
+priv fn cm_run_tab(mut app: BtApp, wi: u64, i: u64, pick: CmPick, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let win_id = app.wins[wi].model.win_id
+    let raw = ly_tab_raw(app.wins[wi].model.ws.tabs[i].id)
+    let cwd = sb_tab_cwd(app.wins[wi].model, app.wins[wi].model.ws.tabs[i])
+    match pick {
+        .NewTab => bt_exec_action(mut app, win_id, .NewTab, mux, now_ns),
+        .Duplicate => bt_exec_new_tab_in(mut app, win_id, if cwd.is_empty() { app.initial_cwd.clone() } else { ag_existing_dir(cwd) }, mux, now_ns),
+        // These work on the active tab.
+        .Rename => { cm_select(mut app, win_id, i, mux, now_ns); bt_exec_action(mut app, win_id, .RenameTab, mux, now_ns) }
+        .SplitRight | .SplitDown => {
+            cm_select(mut app, win_id, i, mux, now_ns)
+            // A tab from the last run has no shell to split until it wakes.
+            if ag_find_dormant(app.wins[wi].model, app.wins[wi].model.ws.tabs[i].focused) is .Some(_) { ag_wake_active(mut app, win_id, true, mux, now_ns) }
+            bt_exec_action(mut app, win_id, if pick == .SplitRight { .SplitRight } else { .SplitDown }, mux, now_ns)
+        }
+        .Wake => { cm_select(mut app, win_id, i, mux, now_ns); ag_wake_active(mut app, win_id, true, mux, now_ns) }
+        .Sleep => ag_sleep_tab(mut app, win_id, i, mux, now_ns),
+        .ResetName => {
+            let _ = ly_rename_tab(mut app.wins[wi].model.ws, i, .None)
+            bt_sync_native_title(mut app.wins[wi])
+            app.wins[wi].model.dirty = true
+        }
+        .MoveToWindow => cm_move_to_window(mut app, win_id, i, mux, now_ns),
+        .MoveBack => if i > 0 { app.wins[wi].model.dirty = ly_move_tab(mut app.wins[wi].model.ws, i, i - 1) || app.wins[wi].model.dirty },
+        .MoveForward => { app.wins[wi].model.dirty = ly_move_tab(mut app.wins[wi].model.ws, i, i + 1) || app.wins[wi].model.dirty }
+        .CopyFolder => if cm_is_line(cwd) { let _ = app.wins[wi].sh.clipboard_write(cwd) },
+        .RevealFolder => dm_open_link(.File { path: cwd, line: .None, col: .None }, true),
+        .CloseTab => bt_request_close_tab(mut app, win_id, i, mux, now_ns),
+        .CloseOthers => cm_request_close_tabs(mut app, wi, raw, false, mux, now_ns),
+        .CloseAfter => cm_request_close_tabs(mut app, wi, raw, true, mux, now_ns),
+        .OpenLink | .CopyLink | .Copy | .Paste | .SelectAll | .Find | .ClearScrollback | .ClosePane => {}
+    }
+}
+
+priv fn cm_run_pane(mut app: BtApp, wi: u64, pane: PaneId, pick: CmPick, link: Option<ui.terminal.LinkTarget>, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let win_id = app.wins[wi].model.win_id
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+    if ly_active_pane(app.wins[wi].model.ws) != .Some(pane) {
+        if !ly_focus_pane(mut app.wins[wi].model.ws, pane) { return }
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    }
+    let action: BtAction = match pick {
+        .OpenLink => {
+            if link is .Some(target) { dm_open_link(target, !app.wins[wi].model.panes[pi].is_remote) }
+            return
+        }
+        .CopyLink => {
+            if link is .Some(target) && cm_is_line(cm_link_text(target)) { let _ = app.wins[wi].sh.clipboard_write(cm_link_text(target)) }
+            return
+        }
+        .SelectAll => {
+            app.wins[wi].model.panes[pi].state.select_all()
+            return
+        }
+        .Copy => .Copy,
+        .Paste => .Paste,
+        .Find => .OpenFind,
+        .ClearScrollback => .ClearScrollback,
+        .SplitRight => .SplitRight,
+        .SplitDown => .SplitDown,
+        .ClosePane => .ClosePane,
+        _ => return,
+    }
+    bt_exec_action(mut app, win_id, action, mux, now_ns)
+}
+
+priv fn cm_select(mut app: BtApp, win_id: u64, i: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if i != app.wins[wi].model.ws.active && ly_select_tab(mut app.wins[wi].model.ws, i) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) }
+}
+
+/// Raw ids of the tabs next to `keep`: all others, or only those after it.
+priv fn cm_tabs_around(ws: LyWorkspace, keep: u64, after: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(k) = bt_find_tab_by_raw(ws.tabs.view_of(), keep) else { return out }
+    for i in 0..ws.tabs.len() { if i > k || !after && i < k { out.push(ly_tab_raw(ws.tabs[i].id)) } }
+    out
+}
+
+/// Closes several tabs, after one question for all of them when closing a tab asks.
+priv fn cm_request_close_tabs(mut app: BtApp, wi: u64, keep: u64, after: bool, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let going = cm_tabs_around(app.wins[wi].model.ws, keep, after)
+    let running: u64 = 0
+    for raw in going {
+        if bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) is .Some(i) { running += bt_count_running_in_tab(app.wins[wi].model, i) }
+    }
+    if bt_close_tab_asks(app.cfg) && running > 0 {
+        present_confirm(mut app, wi, .CloseTabs { keep, after }, running, if going.len() == 1 { "1 tab" } else { "${going.len()} tabs" })
+    } else {
+        cm_close_tabs(mut app, app.wins[wi].model.win_id, keep, after, mux, now_ns)
+    }
+}
+
+priv fn cm_close_tabs(mut app: BtApp, win_id: u64, keep: u64, after: bool, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let going = cm_tabs_around(app.wins[wi].model.ws, keep, after)
+    if going.len() == 0 { return }
+    // The kept tab comes to the front first, so no tab in between counts as seen.
+    if going.contains(ly_tab_raw(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active].id))
+        && bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), keep) is .Some(k) { cm_select(mut app, win_id, k, mux, now_ns) }
+    for raw in going {
+        if bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) is .Some(i) { bt_close_tab_force(mut app, win_id, i, mux, now_ns) }
+    }
+}
+
+/// Moves a tab to a window of its own. Its shells never notice: they belong to the app under their mux id,
+/// so only the panes, the split tree and the tabs' saved sessions change hands.
+priv fn cm_move_to_window(mut app: BtApp, win_id: u64, i: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if i >= app.wins[wi].model.ws.tabs.len() { return }
+    if app.wins[wi].model.ws.tabs.len() < 2 {
+        bt_set_toast(mut app, win_id, "This is the only tab of the window", now_ns)
+        return
+    }
+    bt_finish_rename(mut app.wins[wi], true)
+    // The new window gets the size of this one. The quick terminal is as wide as the screen.
+    let bounds = bt_ws_bounds(app.wins[wi].model)
+    let metrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let grid = metrics.grid_for(bounds.w, bounds.h)
+    let (cols, rows) = if app.wins[wi].model.is_quick { (app.default_cols, app.default_rows) } else { (grid.cols, grid.rows) }
+    let .Some((new_id, _, _)) = bt_push_window(mut app, false, cols, rows, now_ns) else {
+        bt_set_toast(mut app, win_id, "Failed to open window", now_ns)
+        return
+    }
+    let .Some(ni) = bt_find_win_idx(app.wins.view_of(), new_id) else { return }
+    // Text being composed and held buttons stay behind.
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    if i == app.wins[wi].model.ws.active {
+        bt_drop_composition(mut app.wins[wi])
+        if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) && bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi)
+            && !(app.wins[wi].model.panes[pi].state.ime is .Inactive)
+        {
+            bt_send_focused_input(mut app, win_id, .Preedit { text: "", cursor: 0 }, mux, now_ns)
+        }
+    }
+    let .Some(tab) = ly_remove_tab_and_select_mru(mut app.wins[wi].model.ws, i) else { return }
+    for (old, new) in ly_adopt_tab(mut app.wins[ni].model.ws, move tab) {
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), old) is .Some(pi) && app.wins[wi].model.panes.try_remove(pi) is .Some(pane) {
+            pane.state.release_gpu_media(mut app.wins[wi].sh)
+            pane.id = new
+            app.wins[ni].model.panes.push(move pane)
+        }
+        if ag_find_dormant(app.wins[wi].model, old) is .Some(di) && app.wins[wi].model.dormant.try_remove(di) is .Some(saved) {
+            saved.pane = new
+            app.wins[ni].model.dormant.push(move saved)
+        }
+    }
+    let (theme, theme_kind, is_dark) = bt_resolve_active_theme(app.cfg, app.theme_override, app.system_dark)
+    // Faces and cell size can differ between windows and displays.
+    let _ = bt_apply_config_to_win(mut app.wins[ni], app.cfg, theme, theme_kind, is_dark, app.is_headless, true, now_ns)
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    bt_finish_window(mut app, new_id, mux, now_ns)
+    bt_step_present_window(mut app.wins[ni], now_ns, false, true)
+}
+
+/// Once this many actions wait for the menu to close, output waits in the worker too.
+priv const CM_MAX_HELD: u64 = 4096
+
+/// What keeps running while a native menu is open. AppKit holds the main thread until it closes.
+priv struct CmOpen {
+    wins: Vec<BtWin>,
+    shared: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+    waker: std.sys.Waker,
+    limits: ui.terminal.KittyTransferLimits,
+    base_ns: u64,
+    first_ns: u64,
+    /// Exits can close the window of the menu, and other actions need the whole app, so both wait.
+    exits: Vec<BtMuxEvent>,
+    actions: Vec<(u64, PaneId, Vec<ui.terminal.PaneAction>)>,
+}
+
+@c_fn("xeno_menu_tick")
+pub fn cm_menu_tick(_host: u64, ev: ui.engine.HostEvent, box_id: u64) -> u64 needs { ui.WindowHost, ui.terminal.KittyTransferSys } {
+    if box_id == 0 { return 0 }
+    let open: CmOpen = std.hot.box_take<CmOpen>(box_id)
+    if open.first_ns == 0 { open.first_ns = ev.t_ns }
+    cm_tick(mut open, open.base_ns + ev.t_ns.saturating_sub(open.first_ns))
+    std.hot.box_put<CmOpen>(box_id, move open)
+    1
+}
+
+/// Feeds and draws the terminals once, as the main loop does.
+priv fn cm_tick(mut open: CmOpen, now_ns: u64) needs { ui.WindowHost, ui.terminal.KittyTransferSys } {
+    let events: Vec<BtMuxEvent> = if open.actions.len() < CM_MAX_HELD { bt_mux_drain_events(open.shared, open.waker) } else { [] }
+    for ev in move events {
+        match move ev {
+            .Output { mux_id, bytes } => {
+                let .Some((win_id, pane)) = bt_find_pane_by_mux(open.wins.view_of(), mux_id) else { continue }
+                let .Some(wi) = bt_find_win_idx(open.wins.view_of(), win_id) else { continue }
+                let .Some(pi) = bt_find_pane_idx(open.wins[wi].model.panes.view_of(), pane) else { continue }
+                let actions: Vec<ui.terminal.PaneAction> = []
+                open.wins[wi].model.panes[pi].state.feed_local_deferred(bytes.view_of(), now_ns, open.limits, mut actions)
+                if !bt_pane_in_active_tab(open.wins[wi].model.ws, pane) && ly_set_unread(mut open.wins[wi].model.ws, pane, true) { open.wins[wi].model.dirty = true }
+                cm_hold(mut open, wi, pi, move actions)
+            }
+            other => open.exits.push(move other),
+        }
+    }
+    for wi in 0..open.wins.len() {
+        for pi in 0..open.wins[wi].model.panes.len() {
+            let actions: Vec<ui.terminal.PaneAction> = []
+            open.wins[wi].model.panes[pi].state.tick(now_ns, mut actions)
+            cm_hold(mut open, wi, pi, move actions)
+        }
+        bt_step_present_window(mut open.wins[wi], now_ns, false, false)
+    }
+}
+
+/// Sends replies right away, since programs wait for them. The rest waits for the menu to close.
+priv fn cm_hold(mut open: CmOpen, wi: u64, pi: u64, move actions: Vec<ui.terminal.PaneAction>) {
+    let rest: Vec<ui.terminal.PaneAction> = []
+    let mux_id = open.wins[wi].model.panes[pi].mux_id
+    for act in move actions {
+        match move act {
+            .SendBytes(bytes) => bt_mux_push_cmd(open.shared, open.waker, .Send { mux_id, bytes: move bytes }),
+            other => rest.push(move other),
+        }
+    }
+    if rest.len() > 0 { open.actions.push((open.wins[wi].model.win_id, open.wins[wi].model.panes[pi].id, move rest)) }
+}
+
+/// Shows a native menu and returns the id of the chosen item, or 0. The terminals keep running.
+priv fn cm_show_native(mut app: BtApp, host: u64, wire: [u8], x: f32, y: f32, mux: view BtMux, now_ns: u64) -> u64 needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, BtWinHostSys, std.sys.Poll, std.os.Libc, std.Log } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let x16 = (x * 16.0).to_i64()
+    let y16 = (y * 16.0).to_i64()
+    let .Active { shared, waker } = mux else {
+        return BtWinHostSys.show_menu(host, wire, x16, y16, .None, 0)
+    }
+    // Wake-ups would only pile up in the windows' queues.
+    bt_mux_set_hosts(shared, [])
+    let boxed = std.hot.try_box_new<CmOpen>(CmOpen {
+        wins: std.mem.replace(mut app.wins, []), shared: shared.share(), waker: waker.share(), limits: app.kitty_limits.clone(),
+        base_ns: now_ns, first_ns: 0, exits: [], actions: [],
+    })
+    let (open, id): (CmOpen, u64) = match move boxed {
+        .Ok(box_id) => {
+            let picked = BtWinHostSys.show_menu(host, wire, x16, y16, .Some(BtWinHostSys.menu_tick()), box_id)
+            (std.hot.box_into_inner<CmOpen>(box_id), picked)
+        }
+        .Err(unboxed) => (move unboxed, BtWinHostSys.show_menu(host, wire, x16, y16, .None, 0)),
+    }
+    let CmOpen { wins, shared: s2, waker: w2, exits, actions, .. } = move open
+    app.wins = move wins
+    bt_mux_release(.Active { shared: move s2, waker: move w2 })
+    bt_sync_mux_hosts(app, mux, 0)
+    for (win_id, pane, list) in move actions { bt_dispatch_pane_actions(mut app, win_id, pane, mut list, mux, now_ns, false, false) }
+    bt_apply_mux_events(mut app, move exits, mux, now_ns)
+    id
+}

@@ -1,0 +1,362 @@
+/// Right-click menus: what they offer, what an item acts on, and tabs that move to a new window.
+namespace bterm
+
+priv const CMT_RIGHT: u32 = 65536
+priv const CMT_SHIFT: u32 = 2
+priv const CMT_CTRL: u32 = 8
+
+/// One line per item: "-" for a separator, and "!" in front of a disabled item.
+priv fn cmt_items(menu: ui.Menu<CmPick>) -> str {
+    let out: str = ""
+    for node in menu.nodes() {
+        match node {
+            .Item { label, enabled, .. } => { if !enabled { out.push("!") }; out.push(label) }
+            _ => out.push("-"),
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn cmt_down(mods: u32, x: f32, y: f32) -> ui.engine.HostEvent {
+    dmtm_host_event(ui.engine.EV_DOWN, mods, (x * 16.0).to_i32(), (y * 16.0).to_i32())
+}
+
+priv fn cmt_draw(mut win: BtWin) needs { ui.WindowHost } {
+    win.scene.invalidate()
+    let _ = win.scene.step_with(win.model, mut win.sh, ui.OutlineText {}, bt_draw_window)
+}
+
+priv fn cmt_chord(menu: ui.Menu<CmPick>, want: str) -> Option<ui.KeyChord> {
+    for node in menu.nodes() { if node is .Item { label, chord, .. } && label == want { return chord } }
+    .None
+}
+
+priv fn cmt_raw(app: BtApp, i: u64) -> u64 { ly_tab_raw(app.wins[0].model.ws.tabs[i].id) }
+
+test "the tab menu follows the state of the tab and where the tabs are" {
+    let km = km_default(.MacOs)
+    let m = sbt_model(3)
+    let middle = cmt_items(cm_tab_menu(m, 1, km))
+    assert middle == "New Tab\nDuplicate Tab\n-\nRename Tab…\n-\nSplit Right\nSplit Down\n-\nMove to New Window\nMove Up\nMove Down\n-\nCopy Working Directory\nReveal in Finder\n-\nClose Tab\nClose Other Tabs\nClose Tabs Below\n"
+    let first = cmt_items(cm_tab_menu(m, 0, km))
+    assert first.contains("!Move Up\nMove Down\n")
+    let last = cmt_items(cm_tab_menu(m, 2, km))
+    assert last.contains("Move Up\n!Move Down\n") && last.contains("Close Other Tabs\n!Close Tabs Below\n")
+    m.sidebar_w = 0.0
+    let top = cmt_items(cm_tab_menu(m, 1, km))
+    assert top.contains("Move Left\nMove Right\n") && top.contains("Close Tabs to the Right\n") && !top.contains("Below")
+    m.ws.tabs[1].title = .Some("Mine")
+    assert cmt_items(cm_tab_menu(m, 1, km)).contains("Rename Tab…\nReset Name\n")
+    m.panes[1].agent = .Some(.Claude)
+    assert cmt_items(cm_tab_menu(m, 1, km)).contains("Put Agent to Sleep\n")
+    m.panes[1].rest = .Asleep { left: true, since_ns: 0 }
+    assert cmt_items(cm_tab_menu(m, 1, km)).contains("Wake Agent\n")
+    m.panes[1].is_remote = true
+    assert cmt_items(cm_tab_menu(m, 1, km)).contains("Copy Working Directory\n!Reveal in Finder\n")
+    m.panes[1].cwd = "/a\nrm"
+    assert cmt_items(cm_tab_menu(m, 1, km)).contains("!Copy Working Directory\n!Reveal in Finder\n")
+    let alone = cmt_items(cm_tab_menu(sbt_model(1), 0, km))
+    assert alone.contains("!Move to New Window\n") && alone.contains("Close Tab\n!Close Other Tabs\n")
+}
+
+test "the terminal menu offers links and copying only where they apply" {
+    let km = km_default(.MacOs)
+    let m = sbt_model(1)
+    let plain = cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .None, km))
+    assert plain == "!Copy\nPaste\nSelect All\n-\nFind…\nClear Scrollback\n-\nSplit Right\nSplit Down\n-\nClose Pane\n"
+    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.Url("https://a.b")), km)).starts_with("Open Link\nCopy Link\n-\n!Copy\n")
+    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.Url("javascript:x")), km)).starts_with("!Open Link\nCopy Link\n")
+    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.Url("https://a.b/\nrm")), km)).starts_with("!Open Link\n!Copy Link\n")
+    m.panes[0].is_remote = true
+    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .Some(.File { path: "/x", line: .None, col: .None }), km)).starts_with("!Reveal in Finder\nCopy Path\n")
+    let actions: Vec<ui.terminal.PaneAction> = []
+    m.panes[0].state.feed("one\r\ntwo\r\n\r\n", 0, mut actions)
+    m.panes[0].state.select_all()
+    assert m.panes[0].state.term.selected_text().trim() == "one\ntwo"
+    assert cmt_items(cm_pane_menu(m.panes[0], m.ws.tabs[0], .None, km)).starts_with("Copy\n")
+}
+
+test "items show the shortcuts of the current keymap" {
+    let m = sbt_model(2)
+    let menu = cm_tab_menu(m, 0, km_default(.MacOs))
+    assert cmt_chord(menu, "Split Right") == .Some(ui.KeyChord { key_code: 100, mods: 8 })
+    // Arrow keys have to survive the menu's own check of key codes.
+    assert cmt_chord(menu, "Move Down") == .Some(ui.KeyChord { key_code: 63235, mods: 11 })
+    assert cmt_chord(menu, "Move to New Window") is .None
+    let own = km_build(.MacOs, [BtKeybind { chord: "cmd+d", action: "unbind" }, BtKeybind { chord: "f6", action: "move_tab_to_new_window" }])
+    let changed = cm_tab_menu(m, 0, own)
+    assert cmt_chord(changed, "Split Right") is .None
+    assert cmt_chord(changed, "Move to New Window") == .Some(ui.KeyChord { key_code: 63241, mods: 0 })
+}
+
+test "a right click on a tab notes that tab and leaves the active one alone" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let id = app.wins[0].model.win_id
+        cmt_draw(mut app.wins[0])
+        let rows = ui.key("bt_root").child("bt_sidebar").child("body").child("rows")
+        let .Some(row) = app.wins[0].scene.rect_of(rows.index(0)) else { assert false; return }
+        for mods in [CMT_RIGHT, CMT_CTRL] {
+            app.menu = .None
+            assert bt_handle_host_event(mut app, id, cmt_down(mods, row.x + 20.0, row.y + 8.0), "", mux, 1000)
+            let .Some(press) = app.menu else { assert false; return }
+            assert press.target == .Tab(cmt_raw(app, 0)) && app.wins[0].model.ws.active == 2
+        }
+        // The top bar has tabs of its own.
+        app.menu = .None
+        app.wins[0].model.sidebar_w = 0.0
+        app.wins[0].model.dirty = true
+        cmt_draw(mut app.wins[0])
+        let tabs = ui.key("bt_root").child("bt_main").child("bt_bar_wrap").child("bt_bar").child("bt_tabs")
+        let .Some(tab) = app.wins[0].scene.rect_of(tabs.index(1)) else { assert false; return }
+        assert bt_handle_host_event(mut app, id, cmt_down(CMT_RIGHT, tab.x + 10.0, tab.y + 8.0), "", mux, 1000)
+        let .Some(press) = app.menu else { assert false; return }
+        assert press.target == .Tab(cmt_raw(app, 1)) && app.wins[0].model.ws.active == 2
+        // Other platforms have no menu.
+        app.menu = .None
+        app.platform = .Other
+        let _ = bt_handle_host_event(mut app, id, cmt_down(CMT_RIGHT, tab.x + 10.0, tab.y + 8.0), "", mux, 1000)
+        assert app.menu is .None
+    } }
+}
+
+test "programs that report the mouse keep the right click unless Shift is held" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let id = app.wins[0].model.win_id
+        let _ = bt_handle_host_event(mut app, id, cmt_down(CMT_RIGHT, 100.0, 200.0), "", mux, 1000)
+        assert app.menu is .None && app.wins[0].model.panes[0].state.drag is .ForwardedMouse { button: .Right }
+        bt_clear_win_pointer_state(mut app.wins[0])
+        let _ = bt_handle_host_event(mut app, id, cmt_down(CMT_RIGHT | CMT_SHIFT, 100.0, 200.0), "", mux, 1000)
+        assert app.menu is .Some(_) && app.wins[0].pane_buttons_down == 0 && app.wins[0].model.panes[0].state.drag is .None
+        app.menu = .None
+        let actions: Vec<ui.terminal.PaneAction> = []
+        app.wins[0].model.panes[1].state.feed("\x1b[?1002lsee https://example.com/x", 0, mut actions)
+        let rect = bt_pane_rect_for(app.wins[0].model, app.wins[0].model.panes[1].id)
+        let _ = bt_handle_host_event(mut app, id, cmt_down(CMT_RIGHT, rect.x + 100.0, rect.y + 200.0), "", mux, 1000)
+        let .Some(press) = app.menu else { assert false; return }
+        assert press.target == .Pane(ly_pane_raw(app.wins[0].model.panes[1].id))
+        // The link is found without a pointer move before the click.
+        let metrics = app.wins[0].model.panes[1].state.metrics
+        let y = rect.y + metrics.pad_y + metrics.cell_h * 0.5
+        assert cm_link_at(mut app.wins[0], 1, rect.x + metrics.pad_x + metrics.cell_w * 8.0, y, 1000) == .Some(.Url("https://example.com/x"))
+        assert cm_link_at(mut app.wins[0], 1, rect.x + metrics.pad_x + metrics.cell_w * 1.0, y, 1000) is .None
+    } }
+}
+
+test "an item acts on the clicked tab wherever it went, and on nothing once it closed" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let id = app.wins[0].model.win_id
+        let first = cmt_raw(app, 0)
+        app.wins[0].model.ws.tabs[0].title = .Some("Mine")
+        // The tab moves while the menu is open.
+        assert ly_move_tab(mut app.wins[0].model.ws, 0, 1)
+        cm_run(mut app, id, .Tab(first), .ResetName, .None, mux, 1000)
+        assert app.wins[0].model.ws.tabs[1].title is .None && app.wins[0].model.ws.active == 2
+        cm_run(mut app, id, .Tab(first), .MoveBack, .None, mux, 1000)
+        assert cmt_raw(app, 0) == first && app.wins[0].model.ws.active == 2
+        cm_run(mut app, id, .Tab(first), .MoveBack, .None, mux, 1000)
+        assert cmt_raw(app, 0) == first
+        cm_run(mut app, id, .Tab(first), .Rename, .None, mux, 1000)
+        assert app.wins[0].model.overlay is .Rename { .. } && app.wins[0].model.ws.active == 0
+        // A dialog that came up meanwhile wins.
+        cm_run(mut app, id, .Tab(first), .CloseTab, .None, mux, 1000)
+        assert app.wins[0].model.ws.tabs.len() == 3
+        bt_finish_rename(mut app.wins[0], false)
+        bt_close_tab_force(mut app, id, 0, mux, 1000)
+        for pick in [CmPick.CloseTab, .CloseOthers, .MoveToWindow, .Rename, .NewTab] { cm_run(mut app, id, .Tab(first), pick, .None, mux, 1000) }
+        assert app.wins.len() == 1 && app.wins[0].model.ws.tabs.len() == 2 && app.wins[0].model.overlay is .None
+        cm_run(mut app, 99, .Tab(first), .CloseTab, .None, mux, 1000)
+    } }
+}
+
+test "closing several tabs asks once with all sessions, and never when prompts are off" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for asks in [true, false] {
+            let .Some(app) = rnt_app() else { assert false; return }
+            defer bt_consume_app(move app)
+            let id = app.wins[0].model.win_id
+            app.cfg.confirm_close_tab = asks
+            for pi in 0..3 { app.wins[0].model.panes[pi].running = true }
+            let first = cmt_raw(app, 0)
+            cm_run(mut app, id, .Tab(first), .CloseAfter, .None, mux, 1000)
+            if asks {
+                let .Confirm { kind, running_count, title, .. } = app.wins[0].model.overlay else { assert false; return }
+                assert kind == .CloseTabs { keep: first, after: true } && running_count == 2
+                assert ch_confirm_detail(kind, running_count, title) == "This will close 2 tabs and end 2 running sessions."
+                assert confirm_remember_key(kind) == .Some("confirm_close_tab") && app.wins[0].model.ws.tabs.len() == 3
+                bt_handle_msg(mut app, id, .ConfirmAccept, mux, 1000)
+            }
+            assert app.wins[0].model.overlay is .None
+            assert app.wins[0].model.ws.tabs.len() == 1 && cmt_raw(app, 0) == first && app.wins[0].model.panes.len() == 1
+        }
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let keep = cmt_raw(app, 1)
+        for pi in 0..3 { app.wins[0].model.panes[pi].running = false }
+        cm_run(mut app, app.wins[0].model.win_id, .Tab(keep), .CloseOthers, .None, mux, 1000)
+        assert app.wins[0].model.ws.tabs.len() == 1 && cmt_raw(app, 0) == keep
+    } }
+}
+
+test "a tab moves to a new window with its splits, name, badge, sleep state and output" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.next_win_id = 5
+        let id = app.wins[0].model.win_id
+        assert ly_select_tab(mut app.wins[0].model.ws, 0)
+        let .Some(side) = ly_split(mut app.wins[0].model.ws, .Vertical) else { assert false; return }
+        let extra = cht_pane(side)
+        extra.mux_id = 42
+        let actions: Vec<ui.terminal.PaneAction> = []
+        extra.state.feed("kept output", 0, mut actions)
+        app.wins[0].model.panes.push(move extra)
+        app.wins[0].model.panes[0].mux_id = 41
+        app.wins[0].model.panes[0].draft = "unsent"
+        app.wins[0].model.panes[0].agent = .Some(.Claude)
+        app.wins[0].model.panes[0].rest = .Asleep { left: true, since_ns: 7 }
+        app.wins[0].model.ws.tabs[0].title = .Some("Mine")
+        app.wins[0].model.ws.tabs[0].alerts = 3
+        assert ly_resize_split(mut app.wins[0].model.ws, SplitId { raw: 1 }, 0.7)
+        assert ly_select_tab(mut app.wins[0].model.ws, 2)
+        app.wins[0].model.ws.tabs[0].alerts = 3
+        cm_run(mut app, id, .Tab(cmt_raw(app, 0)), .MoveToWindow, .None, mux, 1000)
+
+        assert app.wins.len() == 2 && app.wins[0].model.ws.tabs.len() == 2 && app.wins[0].model.panes.len() == 2
+        assert app.wins[1].model.win_id == 5 && app.focused_win_id == 5
+        let m = app.wins[1].model
+        assert m.ws.tabs.len() == 1 && m.ws.active == 0 && m.panes.len() == 2
+        assert m.ws.tabs[0].title == .Some("Mine") && m.ws.tabs[0].alerts == 3
+        let shown = ly_tab_panes(m.ws.tabs[0])
+        assert shown.len() == 2 && shown[0] == m.panes[0].id && shown[1] == m.panes[1].id
+        assert m.ws.tabs[0].focused == m.panes[1].id
+        let .Split { dir, ratio, .. } = m.ws.tabs[0].nodes[m.ws.tabs[0].root] else { assert false; return }
+        assert dir == .Vertical && ratio == 0.7
+        assert m.panes[0].mux_id == 41 && m.panes[1].mux_id == 42
+        assert m.panes[0].draft == "unsent" && sb_tab_state(m, 0) != .Working && m.panes[0].rest is .Asleep { .. }
+        assert dmtm_pane_text(m.panes[1].state, 2).contains("kept output")
+        // The program's events now reach the new window, and new panes there get ids of their own.
+        let .Some((win, pane)) = bt_find_pane_by_mux(app.wins.view_of(), 42) else { assert false; return }
+        assert win == 5 && pane == app.wins[1].model.panes[1].id
+        let .Some(next) = ly_split(mut app.wins[1].model.ws, .Horizontal) else { assert false; return }
+        assert bt_find_pane_idx(app.wins[1].model.panes.view_of(), next) is .None
+        let _ = ly_close_pane(mut app.wins[1].model.ws, next)
+        // A lone tab stays where it is.
+        bt_exec_action(mut app, 5, .MoveTabToWindow, mux, 1000)
+        assert app.wins.len() == 2
+    } }
+}
+
+test "a tab without a shell yet moves as it is" {
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let tabs = ag_parse_tabs("1\tclaude\tid-1\t/x\tFix login\n")
+        let .Some(gone) = app.wins[0].model.panes.try_remove(1) else { assert false; return }
+        app.wins[0].model.dormant.push(AgDormant { pane: gone.id, saved: tabs[0].panes[0].clone() })
+        app.next_win_id = 5
+        cm_move_to_window(mut app, app.wins[0].model.win_id, 1, mux, 1000)
+        assert app.wins.len() == 2 && app.wins[0].model.dormant.len() == 0
+        let m = app.wins[1].model
+        assert m.dormant.len() == 1 && m.dormant[0].pane == m.ws.tabs[0].focused && sb_tab_state(m, 0) == .Asleep
+    } }
+}
+
+test "running processes survive the move and answer in the new window" {
+    if std.os.target() is .Windows { return }
+    provide { tls.Disabled } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.next_win_id = 5
+        app.next_mux_id = 100
+        let id = app.wins[0].model.win_id
+        let .Some(pane) = ly_new_tab(mut app.wins[0].model.ws) else { assert false; return }
+        assert bt_spawn_pane(mut app, id, pane, vt.GridSize.new(24, 80), "/", "exec cat", false, mux, 0) is .Ok(_)
+        let .Some(pi) = bt_find_pane_idx(app.wins[0].model.panes.view_of(), pane) else { assert false; return }
+        let mux_id = app.wins[0].model.panes[pi].mux_id
+        let pid = app.wins[0].model.panes[pi].shell_pid
+        cm_move_to_window(mut app, id, 3, mux, 0)
+        assert app.wins.len() == 2 && app.inline_locals.len() == 1 && app.inline_locals[0].mux_id == mux_id
+        assert app.wins[1].model.panes[0].shell_pid == pid && app.wins[1].model.panes[0].running
+        bt_send_focused_input(mut app, 5, .Commit { text: "still-here", composed: true, repeat: false }, mux, 0)
+        let seen = false
+        for _ in 0..300 {
+            let events: Vec<BtMuxEvent> = []
+            bt_poll_inline_locals(mut app, 0, mut events)
+            provide { ui.terminal.KittyTransferSys } { bt_apply_mux_events(mut app, move events, mux, 0) }
+            app.wins[1].model.panes[0].state.flush_snapshot()
+            if dmtm_pane_text(app.wins[1].model.panes[0].state, 4).contains("still-here") { seen = true; break }
+            provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(10)) }
+        }
+        assert seen
+    } }
+}
+
+test "terminals keep running while the menu is open and the rest waits until it closes" {
+    provide { tls.Disabled, ui.terminal.KittyTransferSys } { provide { MultiPaneLayers } { provide { std.sys.Poll.Live } {
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        for i in 0..3 { app.wins[0].model.panes[i].mux_id = 10 + i }
+        let poller = std.sys.Poll.open() ?? { assert false; return }
+        let waked: Result<std.sys.Waker, std.sys.IoError> = try { .Ok(poller.waker(bt_MUX_WAKER_TOKEN)?) } catch { err => .Err(err) }
+        let waker = match move waked {
+            .Ok(w) => move w,
+            .Err(_) => { dm_close_poller(mut poller); assert false; return }
+        }
+        let shared = bt_mux_new_shared(move poller, 0)
+        let queue: Vec<BtMuxEvent> = []
+        bt_mux_push_output_slice(mut queue, 10, std.bytes.of_str("back\x1b[6n").view_of())
+        bt_mux_push_output_slice(mut queue, 12, std.bytes.of_str("front\x1b]2;Named\x07").view_of())
+        queue.push(.StreamClosed { mux_id: 11 })
+        std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut st: Vec<BtMuxShared>| { st[0].events.append_move(move queue) })
+        let open = CmOpen {
+            wins: std.mem.replace(mut app.wins, []), shared: move shared, waker: move waker, limits: ui.terminal.KittyTransferLimits.none(),
+            base_ns: 1000, first_ns: 0, exits: [], actions: [],
+        }
+        cm_tick(mut open, 2000)
+        // These panes are two cells wide.
+        assert dmtm_pane_text(open.wins[0].model.panes[0].state, 1) == "ba\n" && dmtm_pane_text(open.wins[0].model.panes[2].state, 1) == "on\n"
+        assert open.wins[0].model.ws.tabs[0].unread && !open.wins[0].model.ws.tabs[2].unread
+        // The answer to a query went out, and the title waits like the exit does.
+        let sent = std.sync.Shared.with_mutex<Vec<BtMuxShared>, u64>(open.shared, |mut st: Vec<BtMuxShared>| -> u64 { st[0].cmds.len() })
+        std.test.assert_msg(sent == 1 && open.actions.len() == 1 && open.exits.len() == 1, "sent ${sent}, held ${open.actions.len()}, exits ${open.exits.len()}")
+        assert open.wins[0].model.panes[2].title != "Named"
+        let CmOpen { wins, shared: s2, waker: w2, .. } = move open
+        app.wins = move wins
+        bt_mux_release(.Active { shared: move s2, waker: move w2 })
+    } } }
+}
+
+test "without a window on screen no menu opens" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { tls.Disabled, ui.terminal.KittyTransferSys, BtWinHostSys } { provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.menu = .Some(CmPress { win_id: app.wins[0].model.win_id, target: .Tab(cmt_raw(app, 0)), x: 20.0, y: 60.0 })
+        cm_show(mut app, mux, 1000)
+        assert app.menu is .None && app.wins.len() == 1 && app.wins[0].model.ws.tabs.len() == 3
+        assert BtWinHostSys.show_menu(0, [1, 2], 0, 0, .Some(BtWinHostSys.menu_tick()), 0) == 0
+    } }
+}

@@ -72,6 +72,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | `worker.blood` | `dm_` / `bt_` | Single-pane threaded PTY worker (`dm_local_worker`) and multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
 | `sidebar.blood` | `sb_` | Vertical tab list, conversation search, and notification badges |
 | `rename.blood` | `rn_` | Renaming a tab in place, in the sidebar or the top bar |
+| `context_menu.blood` | `cm_` | Right-click menus of tabs and terminals, and moving a tab to a new window |
 | `drafts.blood` | `dr_` | Reads unsent text from an agent's input box and types it back |
 | `attach.blood` | `at_` | Dropped files and pasted pictures as paths |
 | `agents.blood` | `ag_` | Launcher entries, agent status, sleep and resume, saved tabs, and repository lookup |
@@ -103,6 +104,12 @@ blood build --dev bterm.main -o /tmp/bterm
   saved Claude Code, omp and pi conversations by title, folder and the start of each typed prompt;
   Enter reopens one in a new tab. `xeno --index-sessions` refreshes the index in
   `~/Library/Caches/xenoterm/sessions.tsv` (`~/.cache/xenoterm` elsewhere) and never changes transcripts.
+- **Right-click menus (macOS):** a right click or `Ctrl`+click on a tab offers renaming, splitting, moving, duplicating,
+  sleeping and closing it, without switching to it first. A right click in a terminal offers the link under the pointer, copy,
+  paste, select all, find, splits and closing the pane. A program that uses the mouse keeps the right click;
+  hold `Shift` for the menu. Terminals keep running and drawing while a menu is open.
+- **Move to New Window:** in the tab menu, and as "Move Tab to New Window" in the palette (`move_tab_to_new_window` in `[keys]`,
+  unbound by default) on every platform. Splits, scrollback, name, agent state and running programs move along.
 - **Agents:** `Cmd+K` (`Ctrl+Shift+K` elsewhere) opens the launcher: start an installed agent in the
   current or a recent folder, start Claude Code in a new worktree, resume a conversation, or switch
   tabs. Clear Scrollback is on `Cmd+Shift+K` (`Ctrl+Alt+Shift+K`). A tab whose agent asks something
