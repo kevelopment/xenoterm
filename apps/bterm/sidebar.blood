@@ -151,6 +151,12 @@ priv fn sb_title_state(title: str) -> (SbState, str) {
     if rest.is_empty() { (state, title.clone()) } else { (state, rest.clone()) }
 }
 
+/// Title of a tab without the status mark of its agent. A name the user gave stays as typed.
+priv fn sb_tab_title(m: BtWinModel, i: u64) -> str {
+    let label = bt_tab_label(m, m.ws.tabs[i], i)
+    if bt_custom_label(m.ws.tabs[i]).is_empty() { sb_title_state(label).1 } else { label }
+}
+
 priv fn sb_tab_state(m: BtWinModel, i: u64) -> SbState {
     let pane = m.ws.tabs[i].focused
     if ag_find_dormant(m, pane) is .Some(di) { return if m.dormant[di].saved.agent is .Some(_) { .Asleep } else { .None } }
@@ -224,7 +230,8 @@ priv fn sb_refresh_hits(mut m: BtWinModel, query: str) {
     for i in 0..m.ws.tabs.len() {
         let label = bt_tab_label(m, m.ws.tabs[i], i)
         let cwd = sb_tab_cwd(m, m.ws.tabs[i])
-        if ss_matches(words.view_of(), label, cwd, "") { hits.push(.Tab(ly_tab_raw(m.ws.tabs[i].id))) }
+        // A tab with a name of its own is also found by the title its program set.
+        if ss_matches(words.view_of(), label, cwd, bt_auto_label(m, m.ws.tabs[i], i)) { hits.push(.Tab(ly_tab_raw(m.ws.tabs[i].id))) }
     }
     for i in ss_filter(m.convs.view_of(), query) {
         if ag_pane_of_conv(m, m.convs[i].id) is .None { hits.push(.Conv(i)) }
@@ -297,11 +304,14 @@ priv fn sb_draw_labels(mut v: ui.View<BtMsg>, look: SbLook, title: str, detail: 
     v.col("labels", ui.Box { w: .Fill, gap: 5.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         v.text_box("title", ch_truncate_utf8(title, chars), .Fill, .Hug, ch_text_style(mut v,
             if strong { look.title } else { look.label }, 12.5, if strong { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
-        if !detail.is_empty() {
-            v.text_box("detail", ch_truncate_utf8(detail, (std.f32.max(14.0, room) / 5.8).to_u64()), .Fill, .Hug,
-                ch_text_style(mut v, detail_ink ?? look.quiet, 11.0, if detail_ink is .Some(_) { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
-        }
+        sb_draw_detail(mut v, look, detail, room, detail_ink)
     }
+}
+
+priv fn sb_draw_detail(mut v: ui.View<BtMsg>, look: SbLook, detail: str, room: f32, ink: Option<ui.Color>) {
+    if detail.is_empty() { return }
+    v.text_box("detail", ch_truncate_utf8(detail, (std.f32.max(14.0, room) / 5.8).to_u64()), .Fill, .Hug,
+        ch_text_style(mut v, ink ?? look.quiet, 11.0, if ink is .Some(_) { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
 }
 
 /// Sidebar colors, all derived from the active terminal theme.
@@ -396,13 +406,14 @@ priv fn sb_row_box(mut v: ui.View<BtMsg>, look: SbLook, selected: bool) -> ui.Bo
 
 priv fn sb_draw_tab(m: BtWinModel, pal: ChPalette, look: SbLook, i: u64, width: f32, mut v: ui.View<BtMsg>) {
     let is_active = i == m.ws.active
-    let hovered = v.hover_within(v.scope_id().index(i))
-    let (_, title) = sb_title_state(bt_tab_label(m, m.ws.tabs[i], i))
+    let hovered = v.hover_within(v.scope_id().index(i)) && !rn_active(m, i)
+    let title = sb_tab_title(m, i)
     let state = sb_tab_state(m, i)
     let alerts = m.ws.tabs[i].alerts
     let place = sb_place(m, i)
     if place == title { place = "" }
-    let badge = alerts > 0 && state != .Blocked
+    let editing = rn_active(m, i)
+    let badge = alerts > 0 && state != .Blocked && !editing
     let trailing: f32 = if hovered { if state == .Idle { 52.0 } else { 24.0 } } else if badge { 32.0 } else { 0.0 }
     let status = match state { .Working => ", working", .Idle => ", idle", .Blocked => ", needs you", .Asleep => ", asleep", .None => "" }
     // Only Claude Code reports questions, so its name would just push the folder out of a narrow row.
@@ -412,8 +423,17 @@ priv fn sb_draw_tab(m: BtWinModel, pal: ChPalette, look: SbLook, i: u64, width: 
         v.describe(ch_selection(is_active), "")
         v.describe_label(if alerts > 0 { "${title}${status}, ${alerts} new" } else { "${title}${status}" })
         sb_draw_mark(mut v, look, state)
-        sb_draw_labels(mut v, look, title, detail, is_active || alerts > 0 || state == .Blocked, width - 60.0 - trailing,
-            if state == .Blocked { .Some(look.blocked) } else { .None })
+        if editing {
+            // Taller than the title it replaces, so the padding keeps both lines where they were.
+            v.col("labels", ui.Box { w: .Fill, gap: 5.0 - RN_PAD_PT, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: if detail.is_empty() { 0.0 } else { RN_PAD_PT } } }) { mut v =>
+                // Padding, mark and gap, as laid out for the text of every row.
+                rn_draw(m, look.title, look.accent, std.f32.max(1.0, width - 2.0 * SB_PAD_PT - 40.0 - HAIRLINE_PT), false, mut v)
+                sb_draw_detail(mut v, look, detail, width - 60.0, if state == .Blocked { .Some(look.blocked) } else { .None })
+            }
+        } else {
+            sb_draw_labels(mut v, look, title, detail, is_active || alerts > 0 || state == .Blocked, width - 60.0 - trailing,
+                if state == .Blocked { .Some(look.blocked) } else { .None })
+        }
         if hovered {
             if state == .Idle {
                 ch_bar_button(mut v, "tab_sleep", pal, "moon", "Put Agent to Sleep", .SleepTab(i), 20.0, 10.0, ch_bg(pal, 1.0), ch_quiet(pal))
@@ -434,7 +454,7 @@ priv fn sb_draw_hit(m: BtWinModel, look: SbLook, i: u64, selected: bool, width: 
         match m.sb_hits[i] {
             .Tab(raw) => {
                 if bt_find_tab_by_raw(m.ws.tabs.view_of(), raw) is .Some(ti) {
-                    let (_, title) = sb_title_state(bt_tab_label(m, m.ws.tabs[ti], ti))
+                    let title = sb_tab_title(m, ti)
                     v.describe_label("${title}, open")
                     sb_draw_mark(mut v, look, sb_tab_state(m, ti))
                     sb_draw_labels(mut v, look, title, sb_join("Open", sb_join(sb_agent(m, ti), sb_place(m, ti))), true, width - 56.0)

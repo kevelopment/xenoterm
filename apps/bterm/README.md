@@ -70,6 +70,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | `inspector.blood` | `bt_insp_` | Pure Terminal Inspector snapshot model and overlay drawer (pending wiring into `main.blood`) |
 | `worker.blood` | `dm_` / `bt_` | Single-pane threaded PTY worker (`dm_local_worker`) and multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
 | `sidebar.blood` | `sb_` | Vertical tab list, conversation search, and notification badges |
+| `rename.blood` | `rn_` | Renaming a tab in place, in the sidebar or the top bar |
 | `drafts.blood` | `dr_` | Reads unsent text from an agent's input box and types it back |
 | `attach.blood` | `at_` | Dropped files and pasted pictures as paths |
 | `agents.blood` | `ag_` | Launcher entries, agent status, sleep and resume, saved tabs, and repository lookup |
@@ -90,6 +91,8 @@ blood build --dev bterm.main -o /tmp/bterm
   config settings.
 - **Sidebar & conversations:** tabs are listed in a sidebar (`vertical_tabs = true`,
   `sidebar_width = 240`, drag its edge to resize); `Cmd+B` switches back to the top tab bar.
+  Double-click a tab, or press `Cmd+Shift+R` (`Ctrl+Shift+R` elsewhere, `rename_tab` in `[keys]`), to rename the active tab in
+  place. Enter or a click elsewhere saves, Escape cancels, and an empty name brings the automatic title back.
   Each row shows the agent (Claude, omp or pi), the folder and the branch.
   Settings > Appearance > Tab bar picks the top bar, a solid sidebar, or a glass one
   (`sidebar_glass = true`, macOS).

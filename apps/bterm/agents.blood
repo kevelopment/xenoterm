@@ -492,7 +492,7 @@ priv fn ag_launcher_entries(m: BtWinModel, tools: [u64], here: str, folders: [st
     }
     for i in 0..m.ws.tabs.len() {
         if i == m.ws.active { continue }
-        let (_, title) = sb_title_state(bt_tab_label(m, m.ws.tabs[i], i))
+        let title = sb_tab_title(m, i)
         out.push(BtPaletteEntry {
             title, category: "Open tabs", shortcut: "", action: .Unbound, theme_idx: .None,
             pick: .Tab(ly_tab_raw(m.ws.tabs[i].id)), detail: sb_place(m, i),
@@ -790,7 +790,7 @@ priv fn ag_sleep_tab(mut app: BtApp, win_id: u64, tab: u64, mux: view BtMux, now
         if active { ag_wake_active(mut app, win_id, true, mux, now_ns) }
         return
     }
-    let label = bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[tab], tab)
+    let label = bt_auto_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[tab], tab)
     let procs = ag_processes()
     let refused = ag_stop(mut app.wins[wi].model.panes[pi], app.home, procs.view_of(), label, active, now_ns)
     app.wins[wi].model.dirty = true
@@ -944,7 +944,7 @@ priv fn ag_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowH
             }
             if doze {
                 if ly_find_pane(app.wins[wi].model.ws, app.wins[wi].model.panes[pi].id) is .Some(loc) {
-                    let label = bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[loc.tab_idx], loc.tab_idx)
+                    let label = bt_auto_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[loc.tab_idx], loc.tab_idx)
                     let _ = ag_stop(mut app.wins[wi].model.panes[pi], app.home, list, label, false, now_ns)
                     // One that cannot sleep now is asked again after another idle period.
                     app.wins[wi].model.panes[pi].quiet_ns = now_ns

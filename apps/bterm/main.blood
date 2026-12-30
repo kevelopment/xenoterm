@@ -2042,6 +2042,8 @@ priv struct BtWin {
     priv paste_image: bool = false,
     bar_press_active: bool = false,
     priv chrome_buttons_down: u8 = 0u8,
+    /// The tab clicked last and when, to tell a double click.
+    priv tab_click: Option<(u64, u64)> = .None,
     pane_buttons_down: u8 = 0u8,
     pane_capture_id: Option<PaneId> = .None,
     last_ptr_in_bar: bool = false,
@@ -5067,6 +5069,13 @@ priv fn bt_exec_action(
         .ToggleSidebar => bt_toggle_sidebar(mut app, win_id, mux, now_ns),
         .SearchConversations => bt_toggle_search(mut app, win_id, mux, now_ns),
         .OpenLauncher => ag_open_launcher(mut app, win_id, now_ns),
+        .RenameTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                bt_clear_win_pointer_state(mut app.wins[wi])
+                if !rn_start(mut app.wins[wi].model) { bt_set_toast(mut app, win_id, "Show the sidebar to rename this tab", now_ns) }
+            }
+        }
         .NextWaiting => ag_go_to_waiting(mut app, win_id, mux, now_ns),
         .SleepTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
@@ -5154,6 +5163,11 @@ priv fn bt_handle_msg(
         .SelectTab(idx) => {
             bt_exec_action(mut app, win_id, BtAction.SelectTab(idx), mux, now_ns)
             ag_wake_active(mut app, win_id, true, mux, now_ns)
+            let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+            if idx < app.wins[wi].model.ws.tabs.len() {
+                let raw = ly_tab_raw(app.wins[wi].model.ws.tabs[idx].id)
+                if rn_click(mut app.wins[wi].tab_click, raw, now_ns) { bt_exec_action(mut app, win_id, BtAction.RenameTab, mux, now_ns) }
+            }
         }
         .SleepTab(idx) => ag_sleep_tab(mut app, win_id, idx, mux, now_ns),
         .NextWaiting => ag_go_to_waiting(mut app, win_id, mux, now_ns),
@@ -5593,6 +5607,7 @@ priv fn unfocus_window(
     now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
     app.wins[wi].model.is_focused = false
+    bt_finish_rename(mut app.wins[wi], true)
     app.wins[wi].ime_has_state = false
     app.wins[wi].tracker = ui.terminal.InputTracker.new()
     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
@@ -5737,6 +5752,64 @@ priv fn bt_forward_ev_to_pane(
             bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, true, true)
         }
     }
+}
+
+/// Events while a tab name is edited. None of them reaches the terminal, except a click outside the field.
+priv fn bt_rename_event(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, ime_text: str, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    rn_sync(mut app.wins[wi].model)
+    if !(app.wins[wi].model.overlay is .Rename { .. }) { return }
+    app.wins[wi].model.dirty = true
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        let px: f32 = ev.a.to_f32() / 16.0
+        let py: f32 = ev.b.to_f32() / 16.0
+        app.wins[wi].has_ptr = true
+        app.wins[wi].pointer_x = px
+        app.wins[wi].pointer_y = py
+        let id = rn_id(app.wins[wi].model)
+        let field = app.wins[wi].scene.rect_of(id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let inside = px >= field.x && px < field.right() && py >= field.y && py < field.bottom()
+        if ev.kind == ui.engine.EV_DOWN && !inside {
+            bt_finish_rename(mut app.wins[wi], true)
+            let _ = bt_handle_host_event(mut app, win_id, ev, ime_text, mux, now_ns)
+        } else if app.wins[wi].scene.rect_of(id.child("line")) is .Some(line) {
+            let _ = app.wins[wi].model.rename.pointer_event(line, ev)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_PREEDIT {
+        app.wins[wi].model.rename.preedit(ime_text, ev.a.to_u64(), ev.b.to_u64())
+        return
+    }
+    if ev.kind == ui.engine.EV_COMMIT {
+        let _ = app.wins[wi].model.rename.commit(ime_text, ev.t_ns)
+        return
+    }
+    if ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_TEXT { return }
+    if ev.kind == ui.engine.EV_KEY && (ev.a == ui.engine.HOST_KEY_ENTER || ev.a == ui.engine.HOST_KEY_TAB || ev.a == ui.engine.HOST_KEY_ESCAPE) {
+        // The Return that picked "Rename Tab" in the palette may still repeat.
+        if (ev.mods & ui.engine.MOD_REPEAT) == 0u32 { bt_finish_rename(mut app.wins[wi], ev.a != ui.engine.HOST_KEY_ESCAPE) }
+        return
+    }
+    let host = app.wins[wi].sh.host_handle()
+    if !(app.wins[wi].model.rename.handle(host, ev) is .Pass) { return }
+    // Shortcuts for tabs and windows save the name first. The rest would act on the terminal behind the field.
+    if km_match_event_full(app.keymap, ev, app.platform) is .Matched(action) {
+        match action {
+            .NewTab | .CloseTab | .ClosePane | .NextTab | .PrevTab | .SelectTab(_) | .MoveTabLeft | .MoveTabRight | .NewWindow | .CloseWindow
+            | .QuitApp | .ToggleSidebar | .SearchConversations | .OpenLauncher | .OpenPalette | .OpenSettings | .NextWaiting => {
+                bt_finish_rename(mut app.wins[wi], true)
+                bt_exec_action(mut app, win_id, action, mux, now_ns)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn bt_finish_rename(mut win: BtWin, save: bool) needs { ui.WindowHost } {
+    if !(win.model.overlay is .Rename { .. }) { return }
+    rn_finish(mut win.model, save)
+    bt_sync_native_title(mut win)
 }
 
 priv fn bt_handle_overlay_event(
@@ -6001,6 +6074,7 @@ priv fn bt_handle_host_event(
         return false
     }
     if ev.kind == ui.engine.EV_QUIT {
+        bt_finish_rename(mut app.wins[wi], true)
         if (ev.mods & bt_UI_QUIT_APP) != 0u32 {
             if app.quitting || bt_any_win_confirming_quit(app.wins.view_of()) || app.quit_prompted_this_tick {
                 return true
@@ -6127,7 +6201,11 @@ priv fn bt_handle_host_event(
             bt_sync_tracker_mods(mut app.wins[wi].tracker, ev, app.platform)
             return false
         }
-        bt_handle_overlay_event(mut app, win_id, ev, ime_text, mux, now_ns)
+        if app.wins[wi].model.overlay is .Rename { .. } {
+            bt_rename_event(mut app, win_id, ev, ime_text, mux, now_ns)
+        } else {
+            bt_handle_overlay_event(mut app, win_id, ev, ime_text, mux, now_ns)
+        }
         return true
     }
     let bar_h: f32 = bt_chrome_bar_height(app.wins[wi].model)
@@ -6471,6 +6549,11 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
             }
         }
     }
+    if win.model.is_focused && (win.model.overlay is .Rename { .. }) {
+        if win.scene.rect_of(rn_id(win.model).child("line")) is .Some(r) {
+            next_ime = DmImeSnap { active: true, x: r.x + win.model.rename.caret_x(), y: r.y, w: 1.5, h: r.h }
+        }
+    }
     if next_ime.active {
         if !win.ime_has_state || !win.last_ime.ime.active
             || win.last_ime.ime.x != next_ime.x || win.last_ime.ime.y != next_ime.y
@@ -6534,6 +6617,8 @@ priv fn bt_sync_all_win_titlebars(mut app: BtApp) needs { BtWinHostSys } {
 
 priv fn bt_win_step_host(mut win: BtWin) -> ui.engine.FrameKind needs { ui.WindowHost } {
     win.scene.invalidate()
+    let host = win.sh.host_handle()
+    rn_layout(mut win.model, win.scene, host)
     win.scene.step_host_with(win.model, mut win.sh, bt_draw_window)
 }
 
@@ -6811,6 +6896,7 @@ priv fn bt_tick_windows(
     let wi: u64 = 0u64
     while wi < app.wins.len() {
         let win_id: u64 = app.wins[wi].model.win_id
+        rn_sync(mut app.wins[wi].model)
         sb_follow_active(mut app.wins[wi].model)
         if sb_animate_search(mut app.wins[wi].model, now_ns) { app.wins[wi].model.dirty = true }
         if app.wins[wi].model.bell_flash && now_ns >= app.wins[wi].bell_until_ns {

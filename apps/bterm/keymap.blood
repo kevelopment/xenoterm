@@ -36,6 +36,7 @@ priv enum BtAction {
     OpenLauncher,
     NextWaiting,
     SleepTab,
+    RenameTab,
     OpenSettings,
     OpenPalette,
     OpenFind,
@@ -152,7 +153,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 51] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 52] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -191,6 +192,7 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 51] = [
     (BtAction.OpenLauncher, "toggle_launcher"),
     (BtAction.NextWaiting, "next_waiting"),
     (BtAction.SleepTab, "sleep_tab"),
+    (BtAction.RenameTab, "rename_tab"),
     (BtAction.OpenSettings, "open_config"),
     (BtAction.OpenPalette, "toggle_command_palette"),
     (BtAction.OpenFind, "start_search"),
@@ -488,6 +490,7 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Cmd+Shift+K", platform, .ClearScrollback)
             km_set_default(mut bindings, "Cmd+J", platform, .NextWaiting)
             km_set_default(mut bindings, "Cmd+Shift+S", platform, .SleepTab)
+            km_set_default(mut bindings, "Cmd+Shift+R", platform, .RenameTab)
             for i in 0u64..BT_EDIT_KEYS.len() {
                 km_set_default(mut bindings, BT_EDIT_KEYS[i].0, platform, .SendText(i))
                 send_texts.push(BT_EDIT_KEYS[i].1.clone())
@@ -538,6 +541,7 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Ctrl+Alt+Shift+K", platform, .ClearScrollback)
             km_set_default(mut bindings, "Ctrl+Shift+J", platform, .NextWaiting)
             km_set_default(mut bindings, "Ctrl+Shift+S", platform, .SleepTab)
+            km_set_default(mut bindings, "Ctrl+Shift+R", platform, .RenameTab)
         },
     }
     BtKeymap { bindings, send_texts, edit_keys }
@@ -676,6 +680,7 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .OpenLauncher
         | .NextWaiting
         | .SleepTab
+        | .RenameTab
         | .OpenSettings
         | .OpenPalette
         | .OpenFind
@@ -988,7 +993,7 @@ priv fn km_palette_entries_for(
     km: BtKeymap,
 ) -> Vec<BtPaletteEntry> {
     let bindings = km.bindings.view_of()
-    let out: Vec<BtPaletteEntry> = Vec.with_capacity(39 + BT_THEME_NAMES.len())
+    let out: Vec<BtPaletteEntry> = Vec.with_capacity(40 + BT_THEME_NAMES.len())
 
     km_push_palette_cmd(mut out, bindings, platform, "New Tab", "Tabs", .NewTab)
     km_push_palette_cmd(mut out, bindings, platform, "Close Tab", "Tabs", .CloseTab)
@@ -996,6 +1001,7 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Previous Tab", "Tabs", .PrevTab)
     km_push_palette_cmd(mut out, bindings, platform, "Move Tab Left", "Tabs", .MoveTabLeft)
     km_push_palette_cmd(mut out, bindings, platform, "Move Tab Right", "Tabs", .MoveTabRight)
+    km_push_palette_cmd(mut out, bindings, platform, "Rename Tab", "Tabs", .RenameTab)
 
     km_push_palette_cmd(mut out, bindings, platform, "Launcher", "Agents", .OpenLauncher)
     km_push_palette_cmd(mut out, bindings, platform, "Go to Next Waiting Tab", "Agents", .NextWaiting)

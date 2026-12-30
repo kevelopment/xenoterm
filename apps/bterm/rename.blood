@@ -1,0 +1,153 @@
+/// Renaming a tab in place (`namespace bterm`). The overlay is `.Rename` while the active tab's title
+/// is a text field in the sidebar, in the top bar's tabs, or in the bar title of a single tab.
+/// `main.blood` routes the events. The name itself is `LyTab.title`.
+namespace bterm
+
+/// How far the field reaches past the text above and below.
+priv const RN_PAD_PT: f32 = 2.5
+/// Width of the field in the bar title before the window has a width.
+priv const RN_TITLE_W_PT: f32 = 200.0
+/// Longest pause between two clicks on a tab that still counts as a double click.
+priv const RN_DOUBLE_NS: u64 = 400000000
+
+/// Where the title of the active tab can be edited right now.
+@derive(Copy, Eq, Show)
+priv enum RnSpot { None, Sidebar, Strip, Title }
+
+priv fn rn_spot(m: BtWinModel) -> RnSpot {
+    if m.ws.active >= m.ws.tabs.len() {
+        .None
+    } else if bt_sidebar_w(m) > 0.0 {
+        .Sidebar
+    } else if bt_chrome_bar_height(m) <= 0.0 {
+        .None
+    } else if m.ws.tabs.len() > 1 {
+        .Strip
+    } else {
+        .Title
+    }
+}
+
+priv fn rn_active(m: BtWinModel, i: u64) -> bool {
+    (m.overlay is .Rename { .. }) && i == m.ws.active
+}
+
+/// Starts editing the title of the active tab with its whole name selected.
+priv fn rn_start(mut m: BtWinModel) -> bool {
+    if rn_spot(m) is .None { return false }
+    let i = m.ws.active
+    let was = rn_name(m, i)
+    m.rename = ui.TextField {}
+    m.rename.set(was)
+    // The caret goes to the front, so a long name keeps showing its start.
+    m.rename.select(was.len(), 0)
+    m.overlay = .Rename { tab: ly_tab_raw(m.ws.tabs[i].id), was }
+    // Brings the row into view if the list was scrolled away from it.
+    m.sb_seen = .None
+    sb_follow_active(mut m)
+    m.dirty = true
+    true
+}
+
+/// The name of tab `i` in full, without an agent's status mark.
+priv fn rn_name(m: BtWinModel, i: u64) -> str {
+    let custom = bt_custom_label(m.ws.tabs[i])
+    ui.field_single_line(if custom.is_empty() { sb_title_state(bt_auto_label(m, m.ws.tabs[i], i)).1 } else { custom })
+}
+
+/// Ends the edit. An empty name brings the automatic title back, and an unchanged one changes nothing.
+priv fn rn_finish(mut m: BtWinModel, save: bool) {
+    let .Rename { tab, was } = m.overlay else { return }
+    if save && m.rename.value != was {
+        // The tab may have closed meanwhile.
+        if bt_find_tab_by_raw(m.ws.tabs.view_of(), tab) is .Some(i) {
+            let name = ch_sanitize_title(m.rename.value)
+            let _ = ly_rename_tab(mut m.ws, i, if name.is_empty() { .None } else { .Some(name) })
+        }
+    }
+    m.overlay = .None
+    m.rename = ui.TextField {}
+    m.dirty = true
+}
+
+/// Ends the edit when its tab closed or another one came to the front.
+priv fn rn_sync(mut m: BtWinModel) {
+    let .Rename { tab, .. } = m.overlay else { return }
+    if m.ws.active >= m.ws.tabs.len() || ly_tab_raw(m.ws.tabs[m.ws.active].id) != tab { rn_finish(mut m, true) }
+}
+
+/// Counts a click on the tab `raw`. Returns whether it completes a double click.
+priv fn rn_click(mut last: Option<(u64, u64)>, raw: u64, now_ns: u64) -> bool {
+    let again = if last is .Some((tab, at)) { tab == raw && now_ns.saturating_sub(at) <= RN_DOUBLE_NS } else { false }
+    last = if again { .None } else { .Some((raw, now_ns)) }
+    again
+}
+
+/// The field, whose "line" child starts where its text does.
+priv fn rn_id(m: BtWinModel) -> ui.Id {
+    let root = ui.key("bt_root")
+    let bar = root.child("bt_main").child("bt_bar_wrap").child("bt_bar")
+    let host = match rn_spot(m) {
+        .Sidebar => root.child("bt_sidebar").child("body").child("rows").index(m.ws.active).child("labels"),
+        .Strip => bar.child("bt_tabs").index(m.ws.active).child("tab_row"),
+        .Title | .None => bar,
+    }
+    host.child("rename")
+}
+
+priv fn rn_font(m: BtWinModel) -> ui.FieldFont {
+    ui.FieldFont { size: if rn_spot(m) == .Title && !ch_has_right_caption(m) { 13.0 } else { 12.5 }, face: ui.FACE_MEDIUM }
+}
+
+/// Measures the text for the next frame.
+priv fn rn_layout(mut m: BtWinModel, scene: ui.Scene<BtMsg>, host: u64) needs { ui.WindowHost } {
+    if !(m.overlay is .Rename { .. }) { return }
+    let w: f32 = match scene.rect_of(rn_id(m)) { .Some(r) => r.w, .None => 0.0 }
+    m.rename.layout(host, rn_font(m), w)
+}
+
+priv fn rn_draw(m: BtWinModel, ink: ui.Color, accent: ui.Color, width: f32, centered: bool, mut v: ui.View<BtMsg>) {
+    let f = m.rename
+    // Text an input method is still composing stands in for the selection.
+    let composing = !f.marked_line.is_empty()
+    let text = if composing { f.marked_line.clone() } else { f.value.clone() }
+    let lead: f32 = if centered { std.f32.max(0.0, std.f32.floor((width - f.line.width) * 0.5)) } else { 0.0 }
+    let room = std.f32.max(1.0, width - lead)
+    // Only the visible part is drawn, so the renderer never shortens it with an ellipsis.
+    let from: u64 = 0
+    let to: u64 = text.len()
+    for i in 0..f.line.x.len() {
+        if i >= f.line.bytes.len() { break }
+        let x = f.line.x[i] - f.line.scroll
+        if x < 0.0 && i + 1 < f.line.bytes.len() { from = f.line.bytes[i + 1] }
+        if x <= room { to = f.line.bytes[i] }
+    }
+    if from > to { from = to }
+    v.row("rename", ui.Box { w: .Fixed { pt: width }, h: .Hug, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.describe_label("Tab name, ${f.value}")
+        if lead > 0.0 { v.spacer("lead", .Fixed { pt: lead }, .Fixed { pt: 1.0 }) }
+        v.stack("line", ui.Box { w: .Fixed { pt: room }, h: .Hug }) { mut v =>
+            v.decorative()
+            if !composing && !f.selection.is_empty() {
+                let a = std.f32.max(0.0, rn_x(f, f.selection.start()))
+                let b = std.f32.min(room, rn_x(f, f.selection.end()))
+                rn_bar(mut v, "sel", a, std.f32.max(0.0, b - a), accent.with_alpha(0.35))
+            }
+            v.row("text", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: std.f32.max(0.0, rn_x(f, from)), top: RN_PAD_PT, right: 0.0, bottom: RN_PAD_PT } }) { mut v =>
+                // A space keeps the height of an empty field.
+                v.text("t", if from == to { " " } else { text[from..to].clone() }, ch_text_style(mut v, ink, rn_font(m).size, ui.FACE_MEDIUM))
+            }
+            if composing || f.selection.is_empty() {
+                rn_bar(mut v, "caret", ch_clamp_f32(f.caret_x(), 0.0, room - 1.5), 1.5, accent)
+            }
+        }
+    }
+}
+
+priv fn rn_x(f: ui.TextField, byte: u64) -> f32 { f.line.offset(byte) - f.line.scroll }
+
+priv fn rn_bar(mut v: ui.View<BtMsg>, key: str, x: f32, w: f32, color: ui.Color) {
+    v.row(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.rect("bar", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: v.style(ui.Style { bg: .Some(color) }) })
+    }
+}

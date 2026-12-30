@@ -1,0 +1,198 @@
+/// Renaming a tab in place: the name, where it is kept, and what the field does with events.
+namespace bterm
+
+priv fn rnt_app() -> Option<BtApp> needs { ui.WindowHost } {
+    let .Some(app) = dmtm_bt_app() else { return .None }
+    let m = sbt_model(3)
+    m.win_w = 800.0
+    m.win_h = 600.0
+    m.is_focused = true
+    app.cfg.vertical_tabs = true
+    app.wins[0].model = move m
+    .Some(move app)
+}
+
+priv fn rnt_type(mut app: BtApp, text: str, mux: view BtMux) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    for i in 0..text.len() {
+        let _ = bt_handle_host_event(mut app, app.wins[0].model.win_id, dmtm_host_event(ui.engine.EV_TEXT, 0u32, 0i32, text.byte(i).to_i32()), "", mux, 1000)
+    }
+}
+
+priv fn rnt_key(mut app: BtApp, mods: u32, key: i32, mux: view BtMux) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let _ = bt_handle_host_event(mut app, app.wins[0].model.win_id, dmtm_host_event(ui.engine.EV_KEY, mods, key, 0i32), "", mux, 1000)
+}
+
+test "a name replaces the automatic title until it is emptied" {
+    let m = sbt_model(2)
+    assert rn_start(mut m) && m.rename.value == "Task 1" && m.rename.selected() == "Task 1"
+    // Unchanged, so the title keeps following the program.
+    rn_finish(mut m, true)
+    assert m.overlay is .None && m.ws.tabs[1].title is .None
+    assert rn_start(mut m)
+    m.rename.set("  My\ttab\u{202E} ")
+    rn_finish(mut m, true)
+    assert m.ws.tabs[1].title == .Some("My tab")
+    m.panes[1].title = "◐ Something else"
+    assert sb_tab_title(m, 1) == "My tab" && sb_tab_state(m, 1) == .Working
+    // Both titles are found.
+    for q in ["my tab", "something"] {
+        sb_refresh_hits(mut m, q)
+        assert m.sb_hits.len() == 1
+    }
+    assert ly_move_tab(mut m.ws, 1, 0) && sb_tab_title(m, 0) == "My tab"
+    assert ly_select_tab(mut m.ws, 0) && rn_start(mut m)
+    m.rename.set("dropped")
+    rn_finish(mut m, false)
+    assert sb_tab_title(m, 0) == "My tab"
+    assert rn_start(mut m)
+    m.rename.set(" ")
+    rn_finish(mut m, true)
+    assert m.ws.tabs[0].title is .None && sb_tab_title(m, 0) == "Something else"
+    m.ws.tabs[0].title = .Some("π day")
+    assert sb_tab_title(m, 0) == "π day"
+}
+
+test "names are saved and restored, and older tab lists still load" {
+    let m = sbt_model(2)
+    m.ws.tabs[0].title = .Some("One\ttwo\nthree")
+    let out = std.bytes.Bytes.new()
+    ag_snapshot(m, mut out, true)
+    let tabs = ag_parse_tabs(out.into_str_lossy())
+    assert tabs.len() == 2 && tabs[0].name == "One two three" && tabs[1].name == ""
+    let fresh = sbt_model(1)
+    ag_restore(mut fresh, tabs.view_of(), ag_front_tab(tabs.view_of()))
+    assert fresh.ws.tabs.len() == 2 && sb_tab_title(fresh, 0) == "One two three"
+    let old = ag_parse_tabs("1\tclaude\tid-1\t/x\tFix login\n")
+    assert old.len() == 1 && old[0].name == "" && old[0].panes[0].title == "Fix login"
+}
+
+test "a sleeping tab keeps its name and its automatic title apart" {
+    let m = sbt_model(1)
+    m.ws.tabs[0].title = .Some("Mine")
+    assert bt_auto_label(m, m.ws.tabs[0], 0) == "✳ Task 0"
+    m.panes[0].kept_title = "Task 0"
+    m.panes[0].agent = .Some(.Claude)
+    m.panes[0].rest = .Asleep { left: true, since_ns: 0 }
+    assert sb_tab_title(m, 0) == "Mine" && rn_start(mut m)
+    m.rename.set("")
+    rn_finish(mut m, true)
+    assert sb_tab_title(m, 0) == "Task 0" && sb_tab_state(m, 0) == .Asleep
+}
+
+test "the field sits where the title was, in the sidebar and in the top bar" {
+    let m = sbt_model(2)
+    m.panes[1].repo = AgRepo { name: "repo", branch: "main" }
+    let labels = ui.key("bt_root").child("bt_sidebar").child("body").child("rows").index(1).child("labels")
+    let (before, _) = open_scene(m, 2048, .Dark)
+    defer before.close()
+    let .Some(title) = before.rect_of(labels.child("title")) else { assert false; return }
+    let .Some(detail) = before.rect_of(labels.child("detail")) else { assert false; return }
+    assert rn_start(mut m)
+    let (after, _) = open_scene(m, 2048, .Dark)
+    defer after.close()
+    let .Some(field) = after.rect_of(rn_id(m)) else { assert false; return }
+    let .Some(detail2) = after.rect_of(labels.child("detail")) else { assert false; return }
+    assert field.h == title.h + 2.0 * RN_PAD_PT
+    assert field.x == title.x && (field.y + field.h * 0.5 - title.y - title.h * 0.5).abs() <= 0.5
+    assert (detail2.y - detail.y).abs() <= 0.5 && detail2.x == detail.x
+    let (nodes, bytes) = cht_pack_a11y(m)
+    assert cht_count_unlabeled_buttons(nodes.view_of()) == 0
+    m.sidebar_w = 0.0
+    let (strip, _) = open_scene(m, 2048, .Dark)
+    defer strip.close()
+    assert rn_spot(m) == .Strip && strip.rect_of(rn_id(m)) is .Some(_)
+    let single = sbt_model(1)
+    single.sidebar_w = 0.0
+    assert rn_start(mut single) && rn_spot(single) == .Title
+    let (bar, _) = open_scene(single, 2048, .Dark)
+    defer bar.close()
+    assert bar.rect_of(rn_id(single)) is .Some(_)
+    rn_finish(mut single, false)
+    single.is_quick = true
+    assert !rn_start(mut single) && single.overlay is .None
+}
+
+test "two quick clicks on one tab are a double click" {
+    let last: Option<(u64, u64)> = .None
+    assert !rn_click(mut last, 1, 1000)
+    assert !rn_click(mut last, 2, 2000)
+    assert rn_click(mut last, 2, 2000 + RN_DOUBLE_NS)
+    assert !rn_click(mut last, 2, 3000 + RN_DOUBLE_NS)
+    assert !rn_click(mut last, 2, 4000 + 2 * RN_DOUBLE_NS)
+}
+
+test "keys edit the name and never reach the terminal, and a click elsewhere saves" {
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let id = app.wins[0].model.win_id
+        // The first click selects at once, the second opens the field.
+        bt_handle_msg(mut app, id, .SelectTab(0), mux, 1000)
+        assert app.wins[0].model.ws.active == 0 && app.wins[0].model.overlay is .None
+        bt_handle_msg(mut app, id, .SelectTab(0), mux, 2000)
+        assert app.wins[0].model.overlay is .Rename { .. }
+        rnt_type(mut app, "abc", mux)
+        rnt_key(mut app, 0u32, ui.engine.HOST_KEY_SPACE, mux)
+        rnt_type(mut app, "def", mux)
+        assert app.wins[0].model.rename.value == "abc def"
+        rnt_key(mut app, KMT_MOD_OPT, ui.engine.HOST_KEY_BACKSPACE, mux)
+        assert app.wins[0].model.rename.value == "abc "
+        // Edit keys and terminal shortcuts stay with the field.
+        rnt_key(mut app, KMT_MOD_PRIMARY, ui.engine.HOST_KEY_LEFT, mux)
+        rnt_key(mut app, 0u32, ui.engine.HOST_KEY_UP, mux)
+        rnt_type(mut app, "x", mux)
+        assert app.wins[0].model.rename.value == "xabc "
+        rnt_key(mut app, 0u32, ui.engine.HOST_KEY_ENTER, mux)
+        assert app.wins[0].model.overlay is .None && app.wins[0].model.ws.tabs[0].title == .Some("xabc")
+        assert app.wins[0].model.native_title == "xabc" || !app.wins[0].sh.is_open()
+
+        bt_exec_action(mut app, id, .RenameTab, mux, 3000)
+        rnt_type(mut app, "no", mux)
+        rnt_key(mut app, 0u32, ui.engine.HOST_KEY_ESCAPE, mux)
+        assert app.wins[0].model.overlay is .None && app.wins[0].model.ws.tabs[0].title == .Some("xabc")
+
+        // A press outside saves and still acts, here on the terminal.
+        bt_exec_action(mut app, id, .RenameTab, mux, 4000)
+        rnt_type(mut app, "kept", mux)
+        let _ = bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 8000i32, 4800i32), "", mux, 5000)
+        assert app.wins[0].model.overlay is .None && app.wins[0].model.ws.tabs[0].title == .Some("kept")
+        assert app.wins[0].pane_buttons_down != 0u8
+        bt_clear_win_pointer_state(mut app.wins[0])
+
+        // Its tab closes during the edit: nothing is renamed and keys work again.
+        bt_exec_action(mut app, id, .RenameTab, mux, 6000)
+        rnt_type(mut app, "gone", mux)
+        let _ = ly_close_tab(mut app.wins[0].model.ws, 0)
+        rnt_type(mut app, "z", mux)
+        assert app.wins[0].model.overlay is .None && app.wins[0].model.ws.tabs.len() == 2
+        for t in app.wins[0].model.ws.tabs.view_of() { assert t.title is .None }
+
+        // The agent finishing only changes the title behind the field.
+        bt_exec_action(mut app, id, .RenameTab, mux, 7000)
+        rnt_type(mut app, "mine", mux)
+        let pane = app.wins[0].model.ws.tabs[app.wins[0].model.ws.active].focused
+        let .Some(pi) = bt_find_pane_idx(app.wins[0].model.panes.view_of(), pane) else { assert false; return }
+        app.wins[0].model.panes[pi].title = "zsh"
+        rnt_key(mut app, 0u32, ui.engine.HOST_KEY_ENTER, mux)
+        assert app.wins[0].model.ws.tabs[app.wins[0].model.ws.active].title == .Some("mine")
+    }
+    }
+}
+
+test "Rename Tab has a default shortcut that can be changed" {
+    for platform in [ui.terminal.HostPlatform.MacOs, ui.terminal.HostPlatform.Other] {
+        let chord = if platform is .MacOs { "cmd+shift+r" } else { "ctrl+shift+r" }
+        let .Some(want) = km_parse_chord(chord, platform) else { assert false; return }
+        let n: u64 = 0
+        for b in km_default(platform).bindings.view_of() { if b.chord == want { n += 1; assert b.action == .RenameTab } }
+        assert n == 1
+        let own = km_build(platform, [BtKeybind { chord: "f6", action: "rename_tab" }])
+        let .Some(f6) = km_parse_chord("f6", platform) else { assert false; return }
+        let found = false
+        for b in own.bindings.view_of() { if b.chord == f6 && b.action == .RenameTab { found = true } }
+        assert found
+    }
+}

@@ -231,6 +231,7 @@ priv fn bt_action_name(action: BtAction) -> Option<str> {
         .OpenLauncher => BtAction.OpenLauncher,
         .NextWaiting => BtAction.NextWaiting,
         .SleepTab => BtAction.SleepTab,
+        .RenameTab => BtAction.RenameTab,
         .OpenSettings => BtAction.OpenSettings,
         .OpenPalette => BtAction.OpenPalette,
         .OpenFind => BtAction.OpenFind,

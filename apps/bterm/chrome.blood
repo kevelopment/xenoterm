@@ -171,6 +171,8 @@ priv enum BtOverlay {
     /// Conversation search, typed into the sidebar.
     Search { query: str, selected: u64 },
     Settings { tab: BtSettingsTab },
+    /// The title of the active tab, with this raw id and name before the edit, is a text field.
+    Rename { tab: u64, was: str },
     Confirm { kind: BtConfirmKind, running_count: u64, title: str, native_alert: Option<ui.AlertId> = .None, remember: bool = false },
 }
 
@@ -315,6 +317,8 @@ priv struct BtWinModel {
     /// Text in the field, kept while it closes.
     priv search_typed: str = "",
     priv reduce_motion: bool = false,
+    /// Text of the tab name being edited.
+    priv rename: ui.TextField = ui.TextField {},
 }
 
 /// Compact theme snapshot carried across chrome draw helpers.
@@ -381,7 +385,7 @@ priv fn bt_win_titlebar_hit_rects(m: BtWinModel, scene: ui.Scene<BtMsg>) -> (f32
     }
     let root = ui.key("bt_root")
     match m.overlay {
-        .None | .Search { .. } => {
+        .None | .Search { .. } | .Rename { .. } => {
             let bar_h = bt_chrome_bar_height(m)
             let bar_id = root.child("bt_main").child("bt_bar_wrap").child("bt_bar")
             if m.ws.tabs.len() > 1u64 {
@@ -389,6 +393,7 @@ priv fn bt_win_titlebar_hit_rects(m: BtWinModel, scene: ui.Scene<BtMsg>) -> (f32
                     ch_push_hit_rect(mut rects, r)
                 }
             }
+            if scene.rect_of(bar_id.child("rename")) is .Some(r) { ch_push_hit_rect(mut rects, r) }
             if scene.rect_of(bar_id.child("bt_bar_actions")) is .Some(r) {
                 ch_push_hit_rect(mut rects, r)
             }
@@ -405,7 +410,7 @@ priv fn bt_win_titlebar_hit_rects(m: BtWinModel, scene: ui.Scene<BtMsg>) -> (f32
                 .Palette { .. } => "bt_pal_overlay",
                 .Settings { .. } => "bt_set_overlay",
                 .Confirm { .. } => "bt_cfm_overlay",
-                .None | .Search { .. } => "",
+                .None | .Search { .. } | .Rename { .. } => "",
             }
             let card_id = root.child(ov_key).child("anchor").child("shadow").child("card")
             if scene.rect_of(card_id) is .Some(r) {
@@ -542,21 +547,28 @@ priv fn tab_progress(m: BtWinModel, tab: LyTab) -> Option<PaneProgress> {
 
 /// Resolve one bounded label for the native title, tab, accessibility and close sheet.
 priv fn bt_tab_label(m: BtWinModel, tab: LyTab, idx: u64) -> str {
-    if tab.title is .Some(t) {
-        let custom = ch_sanitize_title(t)
-        if !custom.is_empty() { return ch_truncate_utf8(custom, CH_TAB_LABEL_CHARS) }
-    }
+    let custom = bt_custom_label(tab)
+    ch_truncate_utf8(if custom.is_empty() { bt_auto_label(m, tab, idx) } else { custom }, CH_TAB_LABEL_CHARS)
+}
+
+/// Name the user gave the tab, or an empty string.
+priv fn bt_custom_label(tab: LyTab) -> str {
+    match tab.title { .Some(t) => ch_sanitize_title(t), .None => "" }
+}
+
+/// Title a tab has without a name of its own: what its program set, or its folder.
+priv fn bt_auto_label(m: BtWinModel, tab: LyTab, idx: u64) -> str {
     if ag_find_dormant(m, tab.focused) is .Some(di) {
         let title = ch_sanitize_title(if m.dormant[di].saved.title.is_empty() { bt_short_cwd(m.dormant[di].saved.cwd, m.home) } else { m.dormant[di].saved.title })
-        if !title.is_empty() { return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS) }
+        if !title.is_empty() { return title }
     }
     if bt_find_pane_idx(m.panes.view_of(), tab.focused) is .Some(pi) {
         let title = ch_sanitize_title(if m.panes[pi].kept_title.is_empty() { m.panes[pi].title } else { m.panes[pi].kept_title })
         if !title.is_empty() && title != dm_DEFAULT_TITLE {
-            return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
+            return title
         }
         let cwd = ch_sanitize_title(bt_short_cwd(m.panes[pi].cwd, m.home))
-        if !cwd.is_empty() { return ch_truncate_utf8(cwd, CH_TAB_LABEL_CHARS) }
+        if !cwd.is_empty() { return cwd }
     }
     if m.ws.tabs.len() <= 1u64 { return dm_DEFAULT_TITLE.clone() }
     "Tab ${idx + 1}"
@@ -1205,6 +1217,7 @@ priv fn draw_bar_title(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v: ui
     }
     let right_used = bar.actions_width + bar.right_padding
     let known = width_known(m)
+    let editing = rn_active(m, m.ws.active) && rn_spot(m) == .Title
     if ch_has_right_caption(m) {
         // Left-align on Windows so the title matches native Win11 chrome and stays legible beside
         // the wide trailing caption-button strip, leaving the open middle for window dragging.
@@ -1222,11 +1235,16 @@ priv fn draw_bar_title(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v: ui
             return
         }
         v.spacer("bt_title_lead", .Fixed { pt: lead_pad }, .Fixed { pt: 1.0 })
-        v.text_box("bt_title", shown, .Fill, .Hug, v.style(ui.Style {
-            color: .Some(if pal.focused { ch_quiet(pal) } else { ch_muted(pal) }),
-            font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Left),
-            text_align: .Some(.Left), text_trim: .Cap,
-        }))
+        if editing {
+            rn_draw(m, ch_ink(pal), ui.terminal.srgb_to_ui(m.theme.link_color, 1.0), if known { room } else { RN_TITLE_W_PT }, false, mut v)
+            v.spacer("bt_title_fill", .Fill, .Fixed { pt: 1.0 })
+        } else {
+            v.text_box("bt_title", shown, .Fill, .Hug, v.style(ui.Style {
+                color: .Some(if pal.focused { ch_quiet(pal) } else { ch_muted(pal) }),
+                font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Left),
+                text_align: .Some(.Left), text_trim: .Cap,
+            }))
+        }
         v.spacer("bt_title_trail", .Fixed { pt: BAR_GAP_PT }, .Fixed { pt: 1.0 })
         return
     }
@@ -1245,6 +1263,11 @@ priv fn draw_bar_title(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v: ui
     }
     if known {
         v.spacer("bt_title_lead", .Fixed { pt: guard - bar.left_padding }, .Fixed { pt: 1.0 })
+    }
+    if editing {
+        rn_draw(m, ch_ink(pal), ui.terminal.srgb_to_ui(m.theme.link_color, 1.0), if known { room } else { RN_TITLE_W_PT }, true, mut v)
+        v.spacer("bt_title_fill", .Fill, .Fixed { pt: 1.0 })
+        return
     }
     v.text_box("bt_title", shown, .Fill, .Hug, v.style(ui.Style {
         color: .Some(if pal.focused { ch_quiet(pal) } else { ch_muted(pal) }),
@@ -1550,7 +1573,8 @@ priv fn bt_draw_tab_strip(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v:
                     pad: ui.Insets.xy(TAB_ACCESSORY_GAP_PT, 0.0),
                 }) { mut v =>
                     let trailing_close = right_cap
-                    if !trailing_close && highlighted {
+                    let editing = rn_active(m, i)
+                    if !trailing_close && highlighted && !editing {
                         // Leading close button matches native macOS tabs; quiet on active, crisp on hover.
                         let close_ink = if is_hovered { ch_quiet(pal) } else { ch_muted(pal) }
                         ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", .CloseTab(i), TAB_ACCESSORY_PT, 8.5,
@@ -1564,13 +1588,17 @@ priv fn bt_draw_tab_strip(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v:
                             if m.ws.tabs[i].unread { ch_dot(mut v, "dot", 5.5, ch_accent(pal, 1.0)) }
                         }
                     }
-                    v.text_box("tab_lbl", ch_truncate_utf8(label, label_chars), .Fill, .Hug, v.style(ui.Style {
-                        color: .Some(if is_active && pal.focused { ch_ink(pal) } else { bar_ink(pal) }),
-                        hover_color: .Some(ch_ink(pal)), inherit_hover: true, text_trim: .Cap,
-                        text_align: .Some(.Center),
-                        font: ui.Font.aligned(12.5, if is_active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center),
-                    }))
-                    if trailing_close && highlighted {
+                    if editing {
+                        rn_draw(m, ch_ink(pal), ui.terminal.srgb_to_ui(m.theme.link_color, 1.0), std.f32.max(1.0, label_room), true, mut v)
+                    } else {
+                        v.text_box("tab_lbl", ch_truncate_utf8(label, label_chars), .Fill, .Hug, v.style(ui.Style {
+                            color: .Some(if is_active && pal.focused { ch_ink(pal) } else { bar_ink(pal) }),
+                            hover_color: .Some(ch_ink(pal)), inherit_hover: true, text_trim: .Cap,
+                            text_align: .Some(.Center),
+                            font: ui.Font.aligned(12.5, if is_active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center),
+                        }))
+                    }
+                    if trailing_close && highlighted && !editing {
                         // Trailing close button matches native Windows tabs while keeping labels centered.
                         let close_ink = if is_hovered { ch_quiet(pal) } else { ch_muted(pal) }
                         ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", .CloseTab(i), TAB_ACCESSORY_PT, 8.5,
@@ -1898,6 +1926,7 @@ priv fn ch_command_symbol(action: BtAction) -> str {
         .OpenLauncher => "sparkle.magnifyingglass",
         .NextWaiting => "bell",
         .SleepTab => "moon",
+        .RenameTab => "pencil",
         .QuitApp => "power",
         .OpenSettings => "gearshape",
         .ReloadConfig => "arrow.clockwise",
@@ -3694,7 +3723,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
         if side_w > 0.0 { bt_draw_sidebar(m, pal, side_w, mut v) }
         bt_draw_toasts(m, pal, bar_h, mut v)
         match m.overlay {
-            .None | .Search { .. } => {}
+            .None | .Search { .. } | .Rename { .. } => {}
             .Palette { query, selected } => bt_draw_palette(m, pal, query, selected, mut v),
             .Settings { tab, .. } => bt_draw_settings(m, pal, tab, mut v),
             .Confirm { kind, running_count, title, native_alert, remember } => {
