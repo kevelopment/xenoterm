@@ -103,6 +103,18 @@ blood build --dev bterm.main -o /tmp/bterm
   shows "Needs you", and `Cmd+J` (`Ctrl+Shift+J`) goes to the next one. Claude Code reports questions
   through a hook that Xenoterm passes with `--settings` when it starts the session; your own settings
   are not changed. Sessions you start by hand, omp and pi only report working and idle.
+- **Text editing keys (macOS):** as in iTerm2's "natural text editing", at the shell prompt and in line editors:
+
+  | Keys | Does | Sends |
+  |---|---|---|
+  | `Option+Left` / `Option+Right` | move by word | `ESC b` / `ESC f` |
+  | `Option+Backspace` / `Option+Delete` | delete word back / forward | `ESC DEL` / `ESC d` |
+  | `Cmd+Left` / `Cmd+Right` | start / end of line | `^A` / `^E` |
+  | `Cmd+Backspace` / `Cmd+Delete` | delete to start / end of line (zsh: `Cmd+Backspace` deletes the whole line) | `^U` / `^K` |
+
+  They are `text:` bindings, so `[keys]` can replace or `unbind` them. A program that turns on the kitty
+  keyboard protocol gets the `Option` chords as real key reports. In the search field and the palette,
+  `Option+Backspace` deletes a word and `Cmd+Backspace` clears.
 - **Pictures & files (macOS):** drop files, screenshots or pictures on a pane, or paste them with `Cmd+V`. The pane gets
   their paths, which Claude Code and omp turn into attachments. Pictures without a file are saved in the temporary folder.
 - **Sleep & restore:** `Cmd+Shift+S` (`Ctrl+Shift+S`) stops an idle Claude Code, omp or pi session and

@@ -2078,3 +2078,29 @@ test "fatal startup stderr attaches parent console before writing and surfaces t
     }
     }
 }
+
+test "bt_erase_query deletes a character, a word with Option, or everything with Cmd" {
+    let plain: vt.KeyMods = vt.KeyMods.none()
+    let opt: vt.KeyMods = vt.KeyMods { alt: true, ..vt.KeyMods.none() }
+    let cmd: vt.KeyMods = vt.KeyMods { super_key: true, ..vt.KeyMods.none() }
+    assert bt_erase_query("fix caf\u{e9}", plain) == "fix caf"
+    assert bt_erase_query("fix caf\u{e9}", opt) == "fix "
+    assert bt_erase_query("src/main  ", opt) == "src/"
+    assert bt_erase_query("", opt) == ""
+    assert bt_erase_query("fix this", cmd) == ""
+}
+
+test "bt_pane_takes_edit_key leaves Option chords to a program using kitty key reports" {
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let .Some(win) = dmtm_bt_multi_win() else { assert false; return }
+        let opt: ui.engine.HostEvent = dmtm_host_event(ui.engine.EV_KEY, KMT_MOD_OPT, ui.engine.HOST_KEY_BACKSPACE, 0i32)
+        let cmd: ui.engine.HostEvent = dmtm_host_event(ui.engine.EV_KEY, KMT_MOD_PRIMARY, ui.engine.HOST_KEY_BACKSPACE, 0i32)
+        assert !bt_pane_takes_edit_key(win.model, .MacOs, opt)
+        let actions: Vec<ui.terminal.PaneAction> = []
+        win.model.panes[0u64].state.feed("\x1b[>1u", 1u64, mut actions)
+        assert bt_pane_takes_edit_key(win.model, .MacOs, opt)
+        assert !bt_pane_takes_edit_key(win.model, .MacOs, cmd)
+    }
+    }
+}

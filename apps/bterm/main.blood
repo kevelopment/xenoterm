@@ -2652,6 +2652,39 @@ priv fn bt_inline_send_tx(mut slot: BtInlineLocal, data: [u8]) needs { pty.PtySy
     }
 }
 
+/// Deletes from the end of an overlay query: Cmd clears it, Option removes the last word.
+priv fn bt_erase_query(s: str, mods: vt.KeyMods) -> str {
+    if mods.super_key {
+        return ""
+    }
+    if !mods.alt {
+        return bt_pop_utf8_scalar(s)
+    }
+    let n: u64 = s.len()
+    while n > 0u64 && !bt_is_word_byte(s.byte(n - 1u64)) {
+        n -= 1u64
+    }
+    while n > 0u64 && bt_is_word_byte(s.byte(n - 1u64)) {
+        n -= 1u64
+    }
+    s[0u64..n].clone()
+}
+
+/// Every byte of a non-ASCII character counts, so a word never splits inside one.
+priv fn bt_is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_lower(std.text.ascii_lower(b)) || std.text.is_ascii_digit(b) || b == '_' || b >= 0x80u8
+}
+
+/// Whether the active pane should encode a `BT_EDIT_KEYS` chord itself: a pane overlay (find,
+/// paste confirmation) is open, or the program asked for kitty key reports, which already tell
+/// Option chords apart. Cmd chords send their bytes either way.
+priv fn bt_pane_takes_edit_key(model: BtWinModel, platform: ui.terminal.HostPlatform, ev: ui.engine.HostEvent) -> bool {
+    let .Some(pid) = ly_active_pane(model.ws) else { return false }
+    let .Some(pi) = bt_find_pane_idx(model.panes.view_of(), pid) else { return false }
+    !(model.panes[pi].state.overlay is ui.terminal.Overlay.None)
+        || (ui.terminal.mods_from_host_for(ev.mods, platform).alt && !model.panes[pi].state.term.kitty_flags().is_empty())
+}
+
 priv fn bt_send_pty_bytes(
     mut app: BtApp,
     mux_id: u64,
@@ -4730,8 +4763,7 @@ priv fn bt_search_key(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, mods
     } else if ev.a == ui.engine.HOST_KEY_ENTER {
         if (ev.mods & ui.engine.MOD_REPEAT) == 0u32 { bt_pick_hit(mut app, win_id, at, mux, now_ns) }
     } else if ev.a == ui.engine.HOST_KEY_BACKSPACE {
-        // Cmd+Backspace clears the field, as it does in every macOS text field.
-        bt_set_search(mut app.wins[wi], if mods.super_key { "" } else { bt_pop_utf8_scalar(typed) })
+        bt_set_search(mut app.wins[wi], bt_erase_query(typed, mods))
     } else if ev.a == ui.engine.HOST_KEY_UP && n > 0 {
         app.wins[wi].model.overlay = BtOverlay.Search { query: typed, selected: if at == 0 { n - 1 } else { at - 1 } }
         app.wins[wi].model.dirty = true
@@ -5058,7 +5090,10 @@ priv fn bt_exec_action(
             }
         }
         .SendText(idx) => {
-            if idx < app.keymap.send_texts.len() {
+            if km_is_edit_key(app.keymap, action) {
+                // Goes through the pane like typed text, so a scrolled-back view snaps to the prompt.
+                bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Commit { text: app.keymap.send_texts[idx].clone(), composed: true, repeat: false }, mux, now_ns)
+            } else if idx < app.keymap.send_texts.len() {
                 if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                     if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
                         if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
@@ -5764,7 +5799,7 @@ priv fn bt_handle_overlay_event(
             if ev.a == ui.engine.HOST_KEY_BACKSPACE {
                 let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
                 if move prev is .Palette { query, .. } {
-                    let next_q: str = bt_pop_utf8_scalar(query)
+                    let next_q: str = bt_erase_query(query, mods)
                     app.wins[wi].model.palette_filtered = km_filter_palette(app.wins[wi].model.palette_entries.view_of(), next_q)
                     app.wins[wi].model.overlay = BtOverlay.Palette { query: move next_q, selected: 0u64 }
                     app.wins[wi].model.dirty = true
@@ -6023,8 +6058,10 @@ priv fn bt_handle_host_event(
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
         match km_match_event_full(app.keymap, ev, app.platform) {
             .Matched(action) => {
-                bt_exec_action(mut app, win_id, action, mux, now_ns)
-                return true
+                if !(km_is_edit_key(app.keymap, action) && bt_pane_takes_edit_key(app.wins[wi].model, app.platform, ev)) {
+                    bt_exec_action(mut app, win_id, action, mux, now_ns)
+                    return true
+                }
             }
             .Consumed => {
                 return true

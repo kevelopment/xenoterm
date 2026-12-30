@@ -73,11 +73,18 @@ priv fn clit_check_default_keybinds(platform: ui.terminal.HostPlatform) {
         assert eq < line.len()
         let chord_str: str = line[10u64..eq]
         let act_str: str = line[(eq + 1u64)..line.len()]
-        assert !act_str.starts_with("text:")
         assert km_parse_chord(chord_str, platform) == .Some(km.bindings[i].chord)
-        match bt_action_name(km.bindings[i].action) {
-            .Some(want_act) => assert act_str == want_act,
-            .None => assert false,
+        if km.bindings[i].action is .SendText(idx) {
+            // The printed payload parses back to the same bytes.
+            let texts: Vec<str> = Vec.new<str>()
+            assert km_parse_action(act_str, mut texts) == .Some(BtAction.SendText(0u64))
+            assert texts[0u64] == km.send_texts[idx]
+        } else {
+            assert !act_str.starts_with("text:")
+            match bt_action_name(km.bindings[i].action) {
+                .Some(want_act) => assert act_str == want_act,
+                .None => assert false,
+            }
         }
         i += 1u64
     }

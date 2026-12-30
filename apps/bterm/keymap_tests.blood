@@ -168,7 +168,7 @@ test "km_default has unique chords and km_build applies overrides, unbinds, and 
     let other: ui.terminal.HostPlatform = ui.terminal.HostPlatform.Other
 
     let def_mac: BtKeymap = km_default(mac)
-    assert def_mac.bindings.len() == 53
+    assert def_mac.bindings.len() == 61
     kmt_assert_unique_chords(def_mac.bindings.view_of())
 
     let def_other: BtKeymap = km_default(other)
@@ -183,15 +183,15 @@ test "km_default has unique chords and km_build applies overrides, unbinds, and 
         BtKeybind { chord: "bad+chord+", action: "text:ignored" },
     ]
     let built: BtKeymap = km_build(mac, overrides.view_of())
-    assert built.bindings.len() == 53
+    assert built.bindings.len() == 61
     kmt_assert_unique_chords(built.bindings.view_of())
-    assert built.send_texts.len() == 1u64
-    assert built.send_texts[0u64] == "ls -la\n"
+    assert built.send_texts.len() == 9u64
+    assert built.send_texts[8u64] == "ls -la\n"
 
     assert km_match_event(built, kmt_key_ev(KMT_MOD_PRIMARY, 116i32), mac) == .Some(BtAction.NewWindow)
     assert km_match_event(built, kmt_key_ev(KMT_MOD_PRIMARY, 107i32), mac) is .None
     assert km_match_event_full(built, kmt_key_ev(KMT_MOD_PRIMARY, 107i32), mac) == BtKeyMatch.Consumed
-    assert km_match_event(built, kmt_key_ev(KMT_MOD_PRIMARY, 106i32), mac) == .Some(BtAction.SendText(0u64))
+    assert km_match_event(built, kmt_key_ev(KMT_MOD_PRIMARY, 106i32), mac) == .Some(BtAction.SendText(8u64))
 }
 
 test "km_normalize_host_key and km_match_event normalize keys and gate auto-repeat" {
@@ -623,4 +623,40 @@ test "default keymaps bind close tab, move tab, and equalize splits on both plat
     assert km_find_action_shortcut(other_map.bindings.view_of(), .MoveTabLeft, .Other) == "Ctrl+Shift+PgUp"
     assert km_find_action_shortcut(other_map.bindings.view_of(), .MoveTabRight, .Other) == "Ctrl+Shift+PgDn"
     assert km_find_action_shortcut(other_map.bindings.view_of(), .EqualizeSplits, .Other) == "Ctrl+Alt+="
+}
+
+test "macOS text-editing chords send their bytes, repeat, and can be overridden" {
+    let mac: ui.terminal.HostPlatform = ui.terminal.HostPlatform.MacOs
+    let km: BtKeymap = km_default(mac)
+    let want: [(u32, i32, str); 8] = [
+        (KMT_MOD_OPT, ui.engine.HOST_KEY_BACKSPACE, "\x1b\x7f"),
+        (KMT_MOD_OPT, ui.engine.HOST_KEY_DELETE, "\x1bd"),
+        (KMT_MOD_OPT, ui.engine.HOST_KEY_LEFT, "\x1bb"),
+        (KMT_MOD_OPT, ui.engine.HOST_KEY_RIGHT, "\x1bf"),
+        (KMT_MOD_PRIMARY, ui.engine.HOST_KEY_BACKSPACE, "\x15"),
+        (KMT_MOD_PRIMARY, ui.engine.HOST_KEY_DELETE, "\x0b"),
+        (KMT_MOD_PRIMARY, ui.engine.HOST_KEY_LEFT, "\x01"),
+        (KMT_MOD_PRIMARY, ui.engine.HOST_KEY_RIGHT, "\x05"),
+    ]
+    for i in 0u64..want.len() {
+        let (mods, code, bytes) = want[i]
+        for held in 0u64..2u64 {
+            let repeat: u32 = if held == 1u64 { ui.engine.MOD_REPEAT } else { 0u32 }
+            let found: Option<BtAction> = km_match_event(km, kmt_key_ev(mods | repeat, code), mac)
+            assert found is .Some(.SendText(_))
+            if found is .Some(action) {
+                assert km_is_edit_key(km, action)
+                if action is .SendText(idx) { assert km.send_texts[idx] == bytes }
+            }
+        }
+    }
+
+    let overrides: Vec<BtKeybind> = [BtKeybind { chord: "alt+backspace", action: "text:\\x17" }]
+    let built: BtKeymap = km_build(mac, overrides.view_of())
+    let custom: Option<BtAction> = km_match_event(built, kmt_key_ev(KMT_MOD_OPT, ui.engine.HOST_KEY_BACKSPACE), mac)
+    assert custom is .Some(.SendText(_))
+    if custom is .Some(action) { assert !km_is_edit_key(built, action) }
+
+    let other: ui.terminal.HostPlatform = ui.terminal.HostPlatform.Other
+    assert km_match_event(km_default(other), kmt_key_ev(KMT_MOD_OPT, ui.engine.HOST_KEY_BACKSPACE), other) is .None
 }

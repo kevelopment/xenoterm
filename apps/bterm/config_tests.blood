@@ -335,7 +335,7 @@ test "cfg_import_ghostty splits keybind chords ending in equals without breaking
     assert loaded.config.keys[6] == BtKeybind { chord: "super++", action: "increase_font_size" }
 
     let keymap = km_build(.MacOs, loaded.config.keys.view_of())
-    assert km_match_event(keymap, kmt_key_ev(KMT_MOD_CTRL_OTHER_SUPER, '='), .MacOs) == .Some(.SendText(0))
-    assert keymap.send_texts[0] == "="
+    assert km_match_event(keymap, kmt_key_ev(KMT_MOD_CTRL_OTHER_SUPER, '='), .MacOs) == .Some(.SendText(8))
+    assert keymap.send_texts[8] == "="
     assert km_match_event(keymap, kmt_key_ev(KMT_MOD_PRIMARY | KMT_MOD_CTRL_OTHER_SUPER, '='), .MacOs) == .Some(.EqualizeSplits)
 }

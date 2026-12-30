@@ -82,6 +82,28 @@ priv struct BtBinding {
 priv struct BtKeymap {
     bindings: Vec<BtBinding>,
     send_texts: Vec<str>,
+    /// The first `edit_keys` payloads of `send_texts` belong to `BT_EDIT_KEYS`.
+    priv edit_keys: u64 = 0u64,
+}
+
+/// macOS text-editing chords and the bytes they send, as in iTerm2's "natural text editing".
+priv const BT_EDIT_KEYS: [(str, str); 8] = [
+    ("Alt+Backspace", "\x1b\x7f"),
+    ("Alt+Delete", "\x1bd"),
+    ("Alt+Left", "\x1bb"),
+    ("Alt+Right", "\x1bf"),
+    ("Cmd+Backspace", "\x15"),
+    ("Cmd+Delete", "\x0b"),
+    ("Cmd+Left", "\x01"),
+    ("Cmd+Right", "\x05"),
+]
+
+/// Whether `action` is one of the `BT_EDIT_KEYS` defaults rather than a user `text:` binding.
+priv fn km_is_edit_key(km: BtKeymap, action: BtAction) -> bool {
+    match action {
+        .SendText(idx) => idx < km.edit_keys,
+        _ => false,
+    }
 }
 
 /// One searchable entry displayed in the command palette (command or built-in theme selector).
@@ -410,6 +432,7 @@ priv fn km_set_default(
 priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
     let bindings: Vec<BtBinding> = Vec.new<BtBinding>()
     let send_texts: Vec<str> = Vec.new<str>()
+    let edit_keys: u64 = 0u64
     match platform {
         .MacOs => {
             km_set_default(mut bindings, "Cmd+T", platform, .NewTab)
@@ -465,6 +488,11 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Cmd+Shift+K", platform, .ClearScrollback)
             km_set_default(mut bindings, "Cmd+J", platform, .NextWaiting)
             km_set_default(mut bindings, "Cmd+Shift+S", platform, .SleepTab)
+            for i in 0u64..BT_EDIT_KEYS.len() {
+                km_set_default(mut bindings, BT_EDIT_KEYS[i].0, platform, .SendText(i))
+                send_texts.push(BT_EDIT_KEYS[i].1.clone())
+            }
+            edit_keys = BT_EDIT_KEYS.len()
         },
         .Other => {
             km_set_default(mut bindings, "Ctrl+Shift+T", platform, .NewTab)
@@ -512,7 +540,7 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Ctrl+Shift+S", platform, .SleepTab)
         },
     }
-    BtKeymap { bindings, send_texts }
+    BtKeymap { bindings, send_texts, edit_keys }
 }
 
 /// Applies user `overrides` in order on top of `km_default(platform)`.
@@ -694,7 +722,7 @@ priv fn km_match_event_full(
             if action == BtAction.Unbound {
                 return BtKeyMatch.Consumed
             }
-            if is_repeat && !km_action_allows_repeat(action) {
+            if is_repeat && !km_action_allows_repeat(action) && !km_is_edit_key(km, action) {
                 return BtKeyMatch.Consumed
             }
             return BtKeyMatch.Matched(action)
