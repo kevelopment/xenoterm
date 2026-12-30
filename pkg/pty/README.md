@@ -70,6 +70,8 @@ behind a structurally linear `Pty` handle.
   `Enabled` for `CanonicalEcho`/`RawEcho`, `Disabled` for `CanonicalNoEcho`/`RawNoEcho`, and
   `Unknown` whenever `Pty.line_mode` is `Unknown`.
 - `Pty.wait_handle(p) -> WaitHandle` / `Pty.process_id(p) -> ProcessId`.
+- `process_info(pid)`, `process_name(pid)`, `process_children(pid)` — parent, group, foreground group,
+  start time, name and children of any process without spawning `ps`. macOS only; empty elsewhere.
 - `Pty.close(move p) -> ExitStatus` — graceful close with a 2,000 ms (`CLOSE_GRACE_MS`) grace wait
   before escalating to `SIGKILL` / `TerminateJobObject` (returns the cached status without touching
   the PID if already reaped via `try_wait` or `signal`). Drain output to EOF first if you want the

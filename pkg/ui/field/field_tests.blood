@@ -920,3 +920,13 @@ test "field_chrome_vspan handles collapsed text rects and non-finite scales" {
     let flat = ui.Rect.new(0.0, 10.0, 100.0, 0.0)
     assert field_chrome_vspan(flat, zero, 16.0, 2.0) == (2.0, 0.0, 4.0, 0.0)
 }
+
+test "a length limit cuts pastes and commits between characters and counts the replaced text" {
+    let f = ui.TextField { max_bytes: 6 }
+    assert f.paste("ab\u{E9}\r\ncd") is .Changed && f.value == "ab\u{E9} c"
+    assert f.commit("x", 1) is .Handled && f.paste("yz") is .Handled
+    f.select(0, 4)
+    assert f.commit("\u{65E5}\u{65E5}", 2) is .Changed && f.value == "\u{65E5} c"
+    f.select(0, 5)
+    assert f.paste("\u{1F600}\u{1F600}") is .Changed && f.value == "\u{1F600}"
+}

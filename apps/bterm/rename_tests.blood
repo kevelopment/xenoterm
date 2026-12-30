@@ -196,3 +196,120 @@ test "Rename Tab has a default shortcut that can be changed" {
         assert found
     }
 }
+
+test "a key that closed an overlay stays out of the terminal until it is pressed again" {
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let id = app.wins[0].model.win_id
+        let enter = ui.engine.HOST_KEY_ENTER
+        let escape = ui.engine.HOST_KEY_ESCAPE
+        let confirm = BtOverlay.Confirm { kind: .ClipboardWrite, running_count: 0, title: "x" }
+        // What an event does: false when it reaches nothing.
+        for (action, key) in [(BtAction.RenameTab, enter), (.RenameTab, escape), (.OpenPalette, escape), (.OpenLauncher, escape), (.OpenSettings, escape), (.SearchConversations, escape)] {
+            if action == .SearchConversations {
+                app.wins[0].model.overlay = .Search { query: "", selected: 0 }
+            } else {
+                bt_exec_action(mut app, id, action, mux, 1000)
+            }
+            assert !(app.wins[0].model.overlay is .None)
+            rnt_key(mut app, 0u32, key, mux)
+            assert app.wins[0].model.overlay is .None
+            assert !bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_KEY, ui.engine.MOD_REPEAT, key, 0i32), "", mux, 1000)
+            // Another key works meanwhile.
+            assert bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_UP, 0i32), "", mux, 1000)
+            assert !bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_KEY_UP, 0u32, key, 0i32), "", mux, 1000)
+            // Pressed again, it is an ordinary key with its own repeats and release.
+            for (kind, mods) in [(ui.engine.EV_KEY, 0u32), (ui.engine.EV_KEY, ui.engine.MOD_REPEAT), (ui.engine.EV_KEY_UP, 0u32)] {
+                assert bt_handle_host_event(mut app, id, dmtm_host_event(kind, mods, key, 0i32), "", mux, 1000)
+            }
+        }
+        // The release got lost: the next press counts at once.
+        for key in [enter, escape] {
+            app.wins[0].model.overlay = confirm.clone()
+            rnt_key(mut app, 0u32, key, mux)
+            assert app.wins[0].model.overlay is .None && app.wins[0].closing_keys.len() == 1
+            assert bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_KEY, 0u32, key, 0i32), "", mux, 1000)
+            assert app.wins[0].closing_keys.len() == 0
+        }
+        // An alert took the press itself, so either key may be down.
+        app.wins[0].model.overlay = .Confirm { kind: .ClipboardWrite, running_count: 0, title: "x", native_alert: ui.AlertId.from_raw(42i32) }
+        assert bt_handle_host_event(mut app, id, dmtm_host_event(ui.EV_ALERT, 0u32, 42i32, ui.ALERT_CONFIRM), "", mux, 1000)
+        assert app.wins[0].model.overlay is .None
+        assert !bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_KEY, ui.engine.MOD_REPEAT, enter, 0i32), "", mux, 1000)
+        assert !bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_KEY_UP, 0u32, escape, 0i32), "", mux, 1000)
+        assert bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_KEY, 0u32, enter, 0i32), "", mux, 1000)
+        // Losing the focus forgets them.
+        app.wins[0].closing_keys = [enter]
+        let _ = bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_BLUR, 0u32, 0i32, 0i32), "", mux, 1000)
+        assert app.wins[0].closing_keys.len() == 0
+        // A shortcut goes on as text once its modifier is up.
+        app.wins[0].closing_keys = [112]
+        assert bt_is_held_key(mut app.wins[0], dmtm_host_event(ui.engine.EV_TEXT, ui.engine.MOD_REPEAT, 0i32, 80i32))
+        assert !bt_is_held_key(mut app.wins[0], dmtm_host_event(ui.engine.EV_TEXT, 0u32, 0i32, 112i32))
+    }
+    }
+}
+
+test "half-composed text stays behind when a rename starts or ends, and committed text stays in the name" {
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let id = app.wins[0].model.win_id
+        let .Some(pid) = ly_active_pane(app.wins[0].model.ws) else { assert false; return }
+        let .Some(pi) = bt_find_pane_idx(app.wins[0].model.panes.view_of(), pid) else { assert false; return }
+        let _ = bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_PREEDIT, 3u32, 3i32, 3i32), "\u{304B}", mux, 1000)
+        assert app.wins[0].model.panes[pi].state.ime is .Preedit { .. }
+        app.wins[0].ime_has_state = true
+        bt_exec_action(mut app, id, .RenameTab, mux, 1000)
+        assert !app.wins[0].ime_has_state && app.wins[0].model.panes[pi].state.ime is .Inactive
+        for ends in [0u8, 1, 2] {
+            bt_exec_action(mut app, id, .RenameTab, mux, 1000)
+            app.wins[0].model.rename.set("")
+            let _ = bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_COMMIT, 0u32, 3i32, 0i32), "\u{65E5}", mux, 1000)
+            let _ = bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_PREEDIT, 3u32, 3i32, 3i32), "\u{304B}", mux, 1000)
+            app.wins[0].ime_has_state = true
+            let at = app.wins[0].model.ws.active
+            if ends == 0 {
+                let _ = bt_handle_host_event(mut app, id, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 8000i32, 4800i32), "", mux, 5000)
+                bt_clear_win_pointer_state(mut app.wins[0])
+            } else if ends == 1 {
+                rnt_key(mut app, 0u32, ui.engine.HOST_KEY_ENTER, mux)
+            } else {
+                assert ly_select_tab(mut app.wins[0].model.ws, 0)
+                bt_sync_rename(mut app.wins[0])
+            }
+            assert app.wins[0].model.overlay is .None && !app.wins[0].ime_has_state
+            assert app.wins[0].model.ws.tabs[at].title == .Some("\u{65E5}")
+            app.wins[0].model.ws.tabs[at].title = .None
+        }
+    }
+    }
+}
+
+test "a name takes no more than fits, however it comes in" {
+    let m = sbt_model(1)
+    assert rn_start(mut m)
+    let big = std.bytes.Bytes.new()
+    for _ in 0..400000u64 { big.push_str("\u{65E5}") }
+    let huge = big.into_str_lossy()
+    let _ = m.rename.paste(huge)
+    assert m.rename.value.len() == dm_TITLE_MAX_BYTES
+    let _ = m.rename.commit(huge, 1)
+    let _ = m.rename.commit("a", 2)
+    assert m.rename.value.len() == dm_TITLE_MAX_BYTES
+    // What it replaces makes room, and a character that does not fit whole is left out.
+    m.rename.select(3, 6)
+    let _ = m.rename.commit("ab", 3)
+    assert m.rename.value.len() == dm_TITLE_MAX_BYTES - 1
+    let _ = m.rename.commit("\u{E9}", 4)
+    assert m.rename.value.len() == dm_TITLE_MAX_BYTES - 1
+    rn_finish(mut m, true)
+    assert m.ws.tabs[0].title is .Some(t) && t.starts_with("\u{65E5}ab\u{65E5}")
+}

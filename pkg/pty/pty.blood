@@ -218,6 +218,12 @@ pub shareable extern service PtySys {
     priv fn reap(pid: i32, force: i32, grace_ms: i32, mut out_kind: i32, mut out_val: u32) -> i32 = "blood_pty_reap";
     @target(os: "linux", os: "macos")
     priv fn test_pgrp_set_probe() -> i32 = "blood_pty_test_pgrp_set_probe";
+    @target(os: "linux", os: "macos")
+    priv fn process_info(pid: i32, mut out: [u64]) -> i32 = "blood_pty_process_info";
+    @target(os: "linux", os: "macos")
+    priv fn process_name(pid: i32, mut out: [u8]) -> u64 = "blood_pty_process_name";
+    @target(os: "linux", os: "macos")
+    priv fn process_children(pid: i32, mut out: [i32]) -> u64 = "blood_pty_process_children";
 
     // Windows ConPTY ops (`kernel32.dll`), infallible (`GetLastError` translates on failure).
     // LLVM parameter/return shapes match `std.rt.WinKernelSys`, `std.WinProcSys`, `std.rt.WinRtSys`,
@@ -1085,4 +1091,44 @@ pub fn Pty.close(move p: Pty) -> ExitStatus needs { PtySys, std.os.Libc } {
 /// inline after closing their window to run the bounded teardown and reap the child when possible.
 pub fn Pty.kill_and_close(move p: Pty) -> ExitStatus needs { PtySys, std.os.Libc } {
     close_and_reap(move p, .Force)
+}
+
+/// One process of the system, as `process_info` sees it.
+@derive(std.Eq, std.Show, Copy)
+pub struct ProcessInfo {
+    /// Process that started it.
+    pub parent: u64,
+    pub group: u64,
+    /// Group in the foreground of its terminal, 0 without a terminal.
+    pub foreground: u64,
+    /// Start time in seconds since 1970.
+    pub started_s: u64,
+}
+
+/// Looks up any process by its id without starting another one. `.None` when it is gone, and always on
+/// other systems than macOS.
+pub fn process_info(pid: u64) -> Option<ProcessInfo> needs { PtySys } {
+    if !(std.os.target() is .MacOs) || pid == 0 || pid > 0x7FFFFFFF { return .None }
+    let raw: [u64; 4] = [0; 4]
+    if PtySys.process_info(pid.to_i32(), mut raw) == 0 { return .None }
+    .Some(ProcessInfo { parent: raw[0], group: raw[1], foreground: raw[2], started_s: raw[3] })
+}
+
+/// Name of a process as `ps -o comm=` prints it: its first argument, which programs such as Claude Code
+/// set to their own name. Empty when it is gone, and always on other systems than macOS.
+pub fn process_name(pid: u64) -> str needs { PtySys } {
+    if !(std.os.target() is .MacOs) || pid == 0 || pid > 0x7FFFFFFF { return "" }
+    let raw: [u8; 1024] = [0; 1024]
+    let n = PtySys.process_name(pid.to_i32(), mut raw)
+    std.text.from_utf8_lossy(raw[0..n])
+}
+
+/// Direct children of a process, at most 1024. Always empty on other systems than macOS.
+pub fn process_children(pid: u64) -> Vec<u64> needs { PtySys } {
+    let out: Vec<u64> = []
+    if !(std.os.target() is .MacOs) || pid == 0 || pid > 0x7FFFFFFF { return out }
+    let raw: [i32; 1024] = [0; 1024]
+    let n = PtySys.process_children(pid.to_i32(), mut raw)
+    for i in 0..n { if raw[i] > 0 { out.push(raw[i].to_u64()) } }
+    out
 }

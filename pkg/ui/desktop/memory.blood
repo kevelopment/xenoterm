@@ -13,6 +13,7 @@ priv struct MemoryDesktopState {
     priv save_calls: Vec<SaveFileOptions>,
     priv current_badge: Option<str>,
     priv system_dark: bool,
+    priv less_motion: bool,
     priv badge_history: Vec<Option<str>>,
     priv opened_urls: Vec<str>,
     priv revealed_files: Vec<str>,
@@ -34,6 +35,7 @@ priv fn empty_memory_state() -> MemoryDesktopState {
         save_calls: [],
         current_badge: .None,
         system_dark: false,
+        less_motion: false,
         badge_history: [],
         opened_urls: [],
         revealed_files: [],
@@ -65,6 +67,8 @@ pub service MemoryDesktopCtrl {
     fn set_clipboard_png(png: Option<Vec<u8>>)
     /// Sets the answer of `system_is_dark`, which starts out `false`.
     fn set_system_dark(dark: bool)
+    /// Sets the answer of `reduces_motion`, which starts out `false`.
+    fn set_reduces_motion(less: bool)
     /// Configures a one-shot error returned by the next valid `Host` call.
     fn set_next_error(err: Option<Error>)
     /// Returns all valid `open_files` requests recorded in this scope.
@@ -122,6 +126,10 @@ pub layer Host.Memory: Host, MemoryDesktopCtrl {
 
     fn set_system_dark(dark: bool) {
         state.with_mutex { mut st => st.system_dark = dark }
+    }
+
+    fn set_reduces_motion(less: bool) {
+        state.with_mutex { mut st => st.less_motion = less }
     }
 
     fn set_next_error(err: Option<Error>) {
@@ -207,6 +215,13 @@ pub layer Host.Memory: Host, MemoryDesktopCtrl {
         state.with_mutex { mut st =>
             take_next_error(mut st)?
             st.system_dark
+        }
+    }
+
+    fn reduces_motion() -> bool fails { Error } {
+        state.with_mutex { mut st =>
+            take_next_error(mut st)?
+            st.less_motion
         }
     }
 

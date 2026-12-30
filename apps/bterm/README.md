@@ -132,7 +132,8 @@ blood build --dev bterm.main -o /tmp/bterm
   keeps its tab; opening the tab resumes it. Text typed but not sent is typed back then.
   An agent that works, waits
   for an answer or still runs a command is left alone. Set `sleep_after_minutes` above 0
-  to put idle background tabs to sleep automatically. `restore_tabs = true` reopens the tabs of the last run from `tabs.tsv`
+  to put idle background tabs to sleep automatically; an agent that leaves its status mark out of the title
+  only does so while Claude Code itself reports that it is idle. `restore_tabs = true` reopens the tabs of the last run from `tabs.tsv`
   next to the config file, with agents asleep until their tab is opened; split panes and unsent text come back too.
   An agent stays awake while its input box holds attachments or more text than it shows, because that cannot be kept.
 - **Appearance:** `appearance = "light" | "dark" | "system"` picks which half of

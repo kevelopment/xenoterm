@@ -328,6 +328,9 @@ test "Host.Memory round-trips dialogs, badges, URLs, notifications, and injected
         assert !ui.desktop.system_is_dark()?
         ui.desktop.MemoryDesktopCtrl.set_system_dark(true)
         assert ui.desktop.system_is_dark()?
+        assert !ui.desktop.reduces_motion()?
+        ui.desktop.MemoryDesktopCtrl.set_reduces_motion(true)
+        assert ui.desktop.reduces_motion()?
         // Dock badge set, empty-clears, explicit clear.
         assert ui.desktop.MemoryDesktopCtrl.current_badge() is .None
         ui.desktop.set_dock_badge(.Some("4"))?

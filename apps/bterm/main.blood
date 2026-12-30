@@ -2044,6 +2044,8 @@ priv struct BtWin {
     priv chrome_buttons_down: u8 = 0u8,
     /// The tab clicked last and when, to tell a double click.
     priv tab_click: Option<(u64, u64)> = .None,
+    /// Keys that closed an overlay and may still be down. Their repeats and release reach nothing.
+    priv closing_keys: Vec<i32> = [],
     pane_buttons_down: u8 = 0u8,
     pane_capture_id: Option<PaneId> = .None,
     last_ptr_in_bar: bool = false,
@@ -4660,17 +4662,11 @@ priv fn bt_toggle_search(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u
     }
     app.wins[wi].model.sb_indexing = bt_start_index()
     app.wins[wi].index_started_ns = now_ns
-    app.wins[wi].model.reduce_motion = bt_reduce_motion()
     bt_set_search(mut app.wins[wi], "")
 }
 
-/// Reads the Reduce Motion setting of macOS, which the window host does not report.
-priv fn bt_reduce_motion() -> bool needs { std.sys.Process } {
-    if !(std.os.target() is .MacOs) { return false }
-    try {
-        let out = std.sys.Process.run(std.sys.Command { args: ["read", "com.apple.universalaccess", "reduceMotion"], ..std.sys.command("/usr/bin/defaults") })?
-        out.stdout.trim() == "1"
-    } catch { _ => false }
+priv fn bt_reduce_motion() -> bool needs { ui.desktop.Host } {
+    try { ui.desktop.reduces_motion()? } catch { _ => false }
 }
 
 priv fn bt_wall_s() -> u64 needs { std.sys.Clock } {
@@ -5073,7 +5069,16 @@ priv fn bt_exec_action(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 bt_clear_win_pointer_state(mut app.wins[wi])
-                if !rn_start(mut app.wins[wi].model) { bt_set_toast(mut app, win_id, "Show the sidebar to rename this tab", now_ns) }
+                if rn_start(mut app.wins[wi].model) {
+                    bt_drop_composition(mut app.wins[wi])
+                    if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) && bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi)
+                        && !(app.wins[wi].model.panes[pi].state.ime is ui.terminal.ImeState.Inactive)
+                    {
+                        bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Preedit { text: "", cursor: 0 }, mux, now_ns)
+                    }
+                } else {
+                    bt_set_toast(mut app, win_id, "Show the sidebar to rename this tab", now_ns)
+                }
             }
         }
         .NextWaiting => ag_go_to_waiting(mut app, win_id, mux, now_ns),
@@ -5607,6 +5612,7 @@ priv fn unfocus_window(
     now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
     app.wins[wi].model.is_focused = false
+    app.wins[wi].closing_keys = []
     bt_finish_rename(mut app.wins[wi], true)
     app.wins[wi].ime_has_state = false
     app.wins[wi].tracker = ui.terminal.InputTracker.new()
@@ -5757,7 +5763,7 @@ priv fn bt_forward_ev_to_pane(
 /// Events while a tab name is edited. None of them reaches the terminal, except a click outside the field.
 priv fn bt_rename_event(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, ime_text: str, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    rn_sync(mut app.wins[wi].model)
+    bt_sync_rename(mut app.wins[wi])
     if !(app.wins[wi].model.overlay is .Rename { .. }) { return }
     app.wins[wi].model.dirty = true
     if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
@@ -5809,7 +5815,20 @@ priv fn bt_rename_event(mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, im
 priv fn bt_finish_rename(mut win: BtWin, save: bool) needs { ui.WindowHost } {
     if !(win.model.overlay is .Rename { .. }) { return }
     rn_finish(mut win.model, save)
+    bt_drop_composition(mut win)
     bt_sync_native_title(mut win)
+}
+
+/// Ends the edit when its tab closed or another one came to the front.
+priv fn bt_sync_rename(mut win: BtWin) needs { ui.WindowHost } {
+    if rn_lost_tab(win.model) { bt_finish_rename(mut win, true) }
+}
+
+/// Discards what an input method is still composing, because the text would land where the focus went.
+/// The next frame places its cursor again.
+priv fn bt_drop_composition(mut win: BtWin) needs { ui.WindowHost } {
+    if win.sh.has_cap(ui.CAP_IME) { let _ = win.sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+    win.ime_has_state = false
 }
 
 priv fn bt_handle_overlay_event(
@@ -6017,6 +6036,39 @@ priv fn bt_sync_tracker_mods(
     )
 }
 
+priv fn bt_overlay_kind(o: BtOverlay) -> u8 {
+    match o { .None => 0, .Palette { .. } => 1, .Settings { .. } => 2, .Confirm { .. } => 3, .Search { .. } => 4, .Rename { .. } => 5 }
+}
+
+/// Keeps `keys`, which just closed an overlay, away from what gets the focus next. That can be another
+/// window.
+priv fn bt_hold_keys(mut app: BtApp, keys: [i32]) {
+    for wi in 0..app.wins.len() {
+        for key in keys { if !app.wins[wi].closing_keys.contains(key) { app.wins[wi].closing_keys.push(key) } }
+    }
+}
+
+/// Whether `ev` only repeats or releases a key that closed an overlay. A fresh press counts again.
+priv fn bt_is_held_key(mut win: BtWin, ev: ui.engine.HostEvent) -> bool {
+    if win.closing_keys.len() == 0 { return false }
+    // Without its modifier a held shortcut goes on as text.
+    let key: i32 = if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP {
+        ev.a
+    } else if (ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT) && ev.b >= 32 {
+        if ev.b >= 65 && ev.b <= 90 { ev.b + 32 } else { ev.b }
+    } else {
+        return false
+    }
+    let repeat = ev.kind != ui.engine.EV_KEY_UP && (ev.mods & ui.engine.MOD_REPEAT) != 0
+    for i in 0..win.closing_keys.len() {
+        if win.closing_keys[i] != key { continue }
+        if repeat { return true }
+        let _ = win.closing_keys.try_remove(i)
+        return ev.kind == ui.engine.EV_KEY_UP
+    }
+    false
+}
+
 priv fn bt_handle_host_event(
     mut app: BtApp,
     win_id: u64,
@@ -6069,6 +6121,8 @@ priv fn bt_handle_host_event(
             if ev.mods == ui.ALERT_REMEMBERED { bt_toggle_confirm_remember(mut app.wins[wi].model) }
             let msg: BtMsg = if ev.b == ui.ALERT_CONFIRM { .ConfirmAccept } else { .ConfirmCancel }
             bt_handle_msg(mut app, win_id, msg, mux, now_ns)
+            // The alert took the press, so any key that answers one may still be down.
+            bt_hold_keys(mut app, [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_ESCAPE, ui.engine.HOST_KEY_SPACE])
             return true
         }
         return false
@@ -6196,7 +6250,9 @@ priv fn bt_handle_host_event(
             }
         }
     }
+    if bt_is_held_key(mut app.wins[wi], ev) { return false }
     if !(app.wins[wi].model.overlay is BtOverlay.None) {
+        let before = bt_overlay_kind(app.wins[wi].model.overlay)
         if ev.kind == ui.engine.EV_MODS {
             bt_sync_tracker_mods(mut app.wins[wi].tracker, ev, app.platform)
             return false
@@ -6205,6 +6261,11 @@ priv fn bt_handle_host_event(
             bt_rename_event(mut app, win_id, ev, ime_text, mux, now_ns)
         } else {
             bt_handle_overlay_event(mut app, win_id, ev, ime_text, mux, now_ns)
+        }
+        if ev.kind == ui.engine.EV_KEY {
+            // The window may be gone with its overlay.
+            let after: u8 = match bt_find_win_idx(app.wins.view_of(), win_id) { .Some(i) => bt_overlay_kind(app.wins[i].model.overlay), .None => 0 }
+            if after != before { bt_hold_keys(mut app, [ev.a]) }
         }
         return true
     }
@@ -6896,8 +6957,10 @@ priv fn bt_tick_windows(
     let wi: u64 = 0u64
     while wi < app.wins.len() {
         let win_id: u64 = app.wins[wi].model.win_id
-        rn_sync(mut app.wins[wi].model)
+        bt_sync_rename(mut app.wins[wi])
         sb_follow_active(mut app.wins[wi].model)
+        // Asked as each animation starts, so a change of the setting counts from the next one on.
+        if sb_search_turns(app.wins[wi].model) { app.wins[wi].model.reduce_motion = bt_reduce_motion() }
         if sb_animate_search(mut app.wins[wi].model, now_ns) { app.wins[wi].model.dirty = true }
         if app.wins[wi].model.bell_flash && now_ns >= app.wins[wi].bell_until_ns {
             app.wins[wi].model.bell_flash = false

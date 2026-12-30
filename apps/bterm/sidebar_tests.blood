@@ -366,3 +366,25 @@ test "typed text keeps its end and the caret clear of the close button" {
     let (nodes, bytes) = cht_pack_a11y(m)
     assert cht_count_unlabeled_buttons(nodes.view_of()) == 0
 }
+
+test "the search asks for Reduce Motion when it opens and again when it closes" {
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.wins[0].model.overlay = .Search { query: "", selected: 0 }
+        assert sb_search_turns(app.wins[0].model)
+        bt_tick_windows(mut app, mux, 1000000000)
+        assert !app.wins[0].model.reduce_motion && app.wins[0].model.search_open < 1.0
+        bt_tick_windows(mut app, mux, 3000000000)
+        assert app.wins[0].model.search_open == 1.0 && !sb_search_turns(app.wins[0].model)
+        // Changed while the app runs.
+        ui.desktop.MemoryDesktopCtrl.set_reduces_motion(true)
+        app.wins[0].model.overlay = .None
+        bt_tick_windows(mut app, mux, 4000000000)
+        assert app.wins[0].model.reduce_motion && app.wins[0].model.search_open == 0.0
+    }
+    }
+}

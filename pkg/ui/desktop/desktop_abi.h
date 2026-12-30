@@ -95,6 +95,9 @@ int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label
 /* Writes 1 to `out_dark` when the system uses its dark appearance, else 0. Main thread only. */
 int32_t blood_ui_desktop_system_is_dark(uint32_t *out_dark);
 
+/* Writes 1 to `out_less` when the user asks for less motion, else 0. Main thread only. */
+int32_t blood_ui_desktop_reduces_motion(uint32_t *out_less);
+
 /* Opens a validated `https://`, `http://`, or `mailto:` URL in the OS handler without a shell.
  * Off-main-thread calls validate/copy synchronously and return immediately upon queueing on the main queue.
  */

@@ -93,6 +93,8 @@ pub service Host {
     fn set_dock_badge(label: Option<str>) fails { Error }
     /// Whether the system currently uses its dark appearance, whatever the app's windows show.
     fn system_is_dark() -> bool fails { Error }
+    /// Whether the user asked the system for less motion.
+    fn reduces_motion() -> bool fails { Error }
     /// Opens a strictly validated `https://`, `http://`, or `mailto:` URL without a shell.
     fn open_url(url: str) fails { Error }
     /// Reveals an existing absolute file or directory path in the system file manager without executing it.
@@ -131,6 +133,12 @@ pub fn set_dock_badge(label: Option<str>) needs { Host } fails { Error } {
 /// Whether the system currently uses its dark appearance, through the active `Host`.
 pub fn system_is_dark() -> bool needs { Host } fails { Error } {
     Host.system_is_dark()?
+}
+
+/// Whether the user currently asks for less motion, through the active `Host`. Cheap enough to ask
+/// before every animation.
+pub fn reduces_motion() -> bool needs { Host } fails { Error } {
+    Host.reduces_motion()?
 }
 
 /// Opens a validated `https://`, `http://`, or `mailto:` URL through the active `Host`.

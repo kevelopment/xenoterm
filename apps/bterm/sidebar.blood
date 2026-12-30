@@ -82,6 +82,11 @@ priv fn sb_search_h(m: BtWinModel) -> f32 {
     if sb_strip_field_w(m) > 0.0 { 0.0 } else { SB_SEARCH_PT * m.search_open }
 }
 
+/// Whether the search was opened or closed since its animation last looked.
+priv fn sb_search_turns(m: BtWinModel) -> bool {
+    m.search_track.target() != (if m.overlay is .Search { .. } { 1.0 } else { 0.0 })
+}
+
 /// Moves the search toward open or closed. Returns whether it has to be drawn again.
 priv fn sb_animate_search(mut m: BtWinModel, now_ns: u64) -> bool {
     let target: f32 = if m.overlay is .Search { .. } { 1.0 } else { 0.0 }

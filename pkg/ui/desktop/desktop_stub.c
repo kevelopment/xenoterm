@@ -67,6 +67,11 @@ int32_t blood_ui_desktop_system_is_dark(uint32_t *out_dark) {
     return BLOOD_DESKTOP_ERR_UNSUPPORTED;
 }
 
+int32_t blood_ui_desktop_reduces_motion(uint32_t *out_less) {
+    if (out_less != NULL) *out_less = 0;
+    return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+}
+
 int32_t blood_ui_desktop_open_url(const uint8_t *url, uint64_t url_len) {
     (void)url;
     (void)url_len;

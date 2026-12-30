@@ -37,7 +37,7 @@ priv fn rn_start(mut m: BtWinModel) -> bool {
     if rn_spot(m) is .None { return false }
     let i = m.ws.active
     let was = rn_name(m, i)
-    m.rename = ui.TextField {}
+    m.rename = ui.TextField { max_bytes: dm_TITLE_MAX_BYTES }
     m.rename.set(was)
     // The caret goes to the front, so a long name keeps showing its start.
     m.rename.select(was.len(), 0)
@@ -70,10 +70,10 @@ priv fn rn_finish(mut m: BtWinModel, save: bool) {
     m.dirty = true
 }
 
-/// Ends the edit when its tab closed or another one came to the front.
-priv fn rn_sync(mut m: BtWinModel) {
-    let .Rename { tab, .. } = m.overlay else { return }
-    if m.ws.active >= m.ws.tabs.len() || ly_tab_raw(m.ws.tabs[m.ws.active].id) != tab { rn_finish(mut m, true) }
+/// Whether the edited tab closed or another one came to the front.
+priv fn rn_lost_tab(m: BtWinModel) -> bool {
+    let .Rename { tab, .. } = m.overlay else { return false }
+    m.ws.active >= m.ws.tabs.len() || ly_tab_raw(m.ws.tabs[m.ws.active].id) != tab
 }
 
 /// Counts a click on the tab `raw`. Returns whether it completes a double click.

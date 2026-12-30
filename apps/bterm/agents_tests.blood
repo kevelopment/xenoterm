@@ -206,6 +206,108 @@ test "agents started by hand are found without a title mark and shells stay shel
     assert m.panes[0].check_ns == 0
 }
 
+test "a job without an agent is looked at again, less and less often, until one shows up" {
+    let m = sbt_model(1)
+    m.panes[0].title = "build"
+    ag_watch(mut m.panes[0], 0, 1000)
+    assert m.panes[0].check_ns == 0
+    let now: u64 = 5000
+    ag_watch(mut m.panes[0], 7, now)
+    assert m.panes[0].check_ns == now + AG_REGISTER_NS
+    let looks: u64 = 0
+    // Ten title changes a second for a minute add no looks.
+    for step in 1..601u64 {
+        now = 5000 + step * 100000000
+        ag_note_title(mut m.panes[0], .None, .None, now)
+        if step % 5 != 0 { continue }
+        ag_watch(mut m.panes[0], 7, now)
+        if now >= m.panes[0].check_ns { m.panes[0].check_ns = 0; looks += 1 }
+    }
+    assert looks >= 5 && looks <= 8
+    // It registers late, with no new title and in the same process.
+    provide { std.sys.MemFs } {
+        let made = try { std.sys.Fs.make_dir_all("/h/.claude/sessions")?; sbt_write("/h/.claude/sessions/7.json", "{\"sessionId\":\"id-1\"}")?; true } catch { _ => false }
+        m.panes[0].shell_pid = 5
+        ag_watch(mut m.panes[0], 7, now + 1)
+        assert made && m.panes[0].check_ns > now && m.panes[0].check_ns <= now + 1 + AG_LOOK_MAX_NS
+        ag_identify(mut m.panes[0], "/h", ag_parse_ps("7 5 7 7 node\n").view_of())
+    }
+    assert m.panes[0].agent == .Some(.Claude)
+    // Another job, or the same one after the agent was forgotten, is new again.
+    ag_forget(mut m.panes[0])
+    ag_watch(mut m.panes[0], 7, 9000)
+    assert m.panes[0].check_ns == 9000 + AG_REGISTER_NS
+    ag_watch(mut m.panes[0], 8, 9500)
+    assert m.panes[0].check_ns == 9500 + AG_REGISTER_NS
+    ag_watch(mut m.panes[0], 0, 9600)
+    assert m.panes[0].check_ns == 0
+}
+
+test "a look that finds nothing new does not draw the window again" {
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        ag_tick(mut app, mux, 1000)
+        app.wins[0].model.panes[0].title = "zsh"
+        app.wins[0].model.dirty = false
+        ag_note_title(mut app.wins[0].model.panes[0], .None, .None, 1000)
+        ag_tick(mut app, mux, 1000 + AG_REGISTER_NS)
+        assert app.wins[0].model.panes[0].check_ns == 0 && !app.wins[0].model.dirty
+        // The agent ended: that shows.
+        app.wins[0].model.panes[0].agent = .Some(.Claude)
+        app.wins[0].model.panes[0].agent_pid = 7
+        app.wins[0].model.panes[0].check_ns = 1
+        ag_tick(mut app, mux, 3000 + AG_REGISTER_NS)
+        assert app.wins[0].model.panes[0].agent is .None && app.wins[0].model.dirty
+    }
+    }
+}
+
+test "a session file from an earlier process with the same pid is not this one's" {
+    provide { std.sys.MemFs } {
+        let made = try {
+            std.sys.Fs.make_dir_all("/h/.claude/sessions")?
+            sbt_write("/h/.claude/sessions/7.json", "{\"sessionId\":\"id-1\",\"startedAt\":5000900}")?
+            true
+        } catch { _ => false }
+        assert made
+        let m = sbt_model(1)
+        m.panes[0].title = "notes.txt"
+        m.panes[0].shell_pid = 5
+        ag_identify(mut m.panes[0], "/h", [ag_proc(7, 5, 7, 7, 5001, "vim")])
+        assert m.panes[0].agent is .None && m.panes[0].conv_id == ""
+        // The name does not matter, as Claude Code runs on its own and in node.
+        for name in ["claude", "node", "2.1.357"] {
+            ag_forget(mut m.panes[0])
+            ag_identify(mut m.panes[0], "/h", [ag_proc(7, 5, 7, 7, 5000, name)])
+            assert m.panes[0].agent == .Some(.Claude) && m.panes[0].conv_id == "id-1"
+        }
+        assert ag_claude_id("/h", 7, 0) is .Some(_)
+        assert ag_proc(7, 5, 7, 7, 0, "pi - Fix login").agent == .Some(.Pi) && ag_proc(7, 5, 7, 7, 0, "-zsh").agent is .None
+    }
+}
+
+test "without a mark or a clear status an agent only sleeps when asked to" {
+    provide { std.sys.MemFs } {
+        let m = sbt_model(1)
+        m.panes[0].agent = .Some(.Claude)
+        m.panes[0].agent_pid = 7
+        let made = try { std.sys.Fs.make_dir_all("/h/.claude/sessions")?; true } catch { _ => false }
+        // title, status, busy when asked, busy on its own
+        for (title, status, asked, alone) in [("Fix", "idle", false, false), ("Fix", "busy", true, true), ("Fix", "", false, true), ("Fix", "thinking", false, true),
+            ("✳ Fix", "", false, false), ("✳ Fix", "busy", true, true), ("◐ Fix", "idle", true, true)] {
+            made = made && (try { sbt_write("/h/.claude/sessions/7.json", "{\"sessionId\":\"id-1\",\"status\":\"${status}\"}")?; true } catch { _ => false })
+            m.panes[0].title = title.clone()
+            assert ag_is_busy(m.panes[0], "/h", true) == asked
+            assert ag_is_busy(m.panes[0], "/h", false) == alone
+        }
+        assert made
+    }
+}
+
 test "the launcher lists the current folder first and searches the rest" {
     let m = sbt_model(2)
     for i in 0u64..8u64 { m.convs.push(sbt_conv("c${i}", "Old ${i}", "/home/orbit", "")) }

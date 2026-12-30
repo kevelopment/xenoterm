@@ -798,6 +798,16 @@ int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label
 
 /* ---- System appearance ---- */
 
+int32_t blood_ui_desktop_reduces_motion(uint32_t *out_less) {
+    if (out_less == NULL) return BLOOD_DESKTOP_ERR_INVALID_ARG;
+    *out_less = 0u;
+    if (![NSThread isMainThread]) return BLOOD_DESKTOP_ERR_FAILED;
+    @autoreleasepool {
+        *out_less = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1u : 0u;
+    }
+    return BLOOD_DESKTOP_OK;
+}
+
 int32_t blood_ui_desktop_system_is_dark(uint32_t *out_dark) {
     if (out_dark == NULL) return BLOOD_DESKTOP_ERR_INVALID_ARG;
     *out_dark = 0u;

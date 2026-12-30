@@ -28,6 +28,7 @@
 #include <limits.h>
 #include <sys/proc.h>
 #include <sys/proc_info.h>
+#include <sys/sysctl.h>
 #else
 #include <dirent.h>
 #include <sys/vfs.h>
@@ -1004,4 +1005,79 @@ int32_t blood_pty_reap(int32_t pid_in, int32_t force, int32_t grace_ms, int32_t 
     }
     if (w < 0) return errno ? (int32_t)errno : EIO;
     return sig_err != 0 ? (int32_t)sig_err : ETIMEDOUT;
+}
+/* Looks up any process: parent, process group, foreground group of its terminal, and start time in
+ * seconds since 1970. Returns 0 when it is gone, or on Linux. */
+int32_t blood_pty_process_info(int32_t pid, uint64_t *out, uint64_t out_len) {
+    if (pid <= 0 || out == NULL || out_len < 4u) return 0;
+#ifdef __APPLE__
+    struct proc_bsdinfo b;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &b, (int)sizeof(b)) == (int)sizeof(b)) {
+        out[0] = b.pbi_ppid;
+        out[1] = b.pbi_pgid;
+        out[2] = b.e_tpgid;
+        out[3] = b.pbi_start_tvsec;
+        return 1;
+    }
+    /* Processes of other users, such as sudo, only answer here. */
+    struct kinfo_proc k;
+    size_t len = sizeof(k);
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+    if (sysctl(mib, 4, &k, &len, NULL, 0) != 0 || len == 0u) return 0;
+    out[0] = (uint64_t)k.kp_eproc.e_ppid;
+    out[1] = (uint64_t)k.kp_eproc.e_pgid;
+    out[2] = k.kp_eproc.e_tpgid > 0 ? (uint64_t)k.kp_eproc.e_tpgid : 0u;
+    out[3] = (uint64_t)k.kp_proc.p_starttime.tv_sec;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+/* Copies what `ps -o comm=` prints: the first argument, which a program can change to its own title,
+ * or the short name for processes of other users. Returns the bytes written. */
+uint64_t blood_pty_process_name(int32_t pid, uint8_t *out, uint64_t out_len) {
+    if (pid <= 0 || out == NULL || out_len == 0u) return 0u;
+#ifdef __APPLE__
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    size_t len = 0u;
+    /* A buffer that is too small gets the end of the arguments, so ask for the size first. */
+    if (sysctl(mib, 3, NULL, &len, NULL, 0) == 0 && len > sizeof(int)) {
+        len += 4096u;
+        char *buf = malloc(len);
+        if (buf == NULL) return 0u;
+        if (sysctl(mib, 3, buf, &len, NULL, 0) == 0) {
+            /* argc, the executable path, padding, then the arguments. */
+            size_t i = sizeof(int);
+            while (i < len && buf[i] != '\0') i++;
+            while (i < len && buf[i] == '\0') i++;
+            size_t n = 0u;
+            while (i + n < len && buf[i + n] != '\0' && n < out_len) n++;
+            memcpy(out, buf + (i < len ? i : 0u), n);
+            free(buf);
+            if (n > 0u) return n;
+        } else {
+            free(buf);
+        }
+    }
+    struct proc_bsdshortinfo b;
+    if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &b, (int)sizeof(b)) != (int)sizeof(b)) return 0u;
+    size_t n = strnlen(b.pbsi_comm, sizeof(b.pbsi_comm));
+    if (n > out_len) n = (size_t)out_len;
+    memcpy(out, b.pbsi_comm, n);
+    return n;
+#else
+    return 0u;
+#endif
+}
+
+/* Writes the direct children of `pid` and returns how many there are, at most `out_len`. */
+uint64_t blood_pty_process_children(int32_t pid, int32_t *out, uint64_t out_len) {
+    if (pid <= 0 || out == NULL || out_len == 0u || out_len > 65536u) return 0u;
+#ifdef __APPLE__
+    int bytes = proc_listpids(PROC_PPID_ONLY, (uint32_t)pid, out, (int)(out_len * sizeof(int32_t)));
+    return bytes > 0 ? (uint64_t)bytes / sizeof(int32_t) : 0u;
+#else
+    return 0u;
+#endif
 }
