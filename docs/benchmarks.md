@@ -79,4 +79,6 @@ Some numbers can't drop much further, whatever the terminal does:
 - The graphics driver takes about 90 MB as soon as anything is drawn, even in an empty test program, and
   gives it back about two seconds after the last frame.
 - Drawing 30 empty frames a second costs about 1.6% CPU.
+- An empty window of this size that shows one color needs 58 MB while the display is off, where Xenoterm
+  needs 79 MB. With the display on, that is about 30 MB against 51 MB.
 - `/usr/bin/login` alone takes about 40 ms, and zsh 3 ms, before macOS app launch time.
