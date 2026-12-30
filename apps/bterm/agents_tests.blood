@@ -391,6 +391,8 @@ test "an agent Xenoterm started sleeps on its own without a mark, one started by
         m.panes[0].agent = .Some(.Claude)
         let made = try { std.sys.Fs.make_dir_all("/h/.claude/sessions")?; sbt_write("/h/.claude/sessions/7.json", "{\"status\":\"busy\"}")?; true } catch { _ => false }
         assert made && ag_is_busy(m.panes[0], "/h", false)
+        // So does a Claude whose status is missing, even one that Xenoterm started.
+        assert (try { sbt_write("/h/.claude/sessions/7.json", "{}")?; true } catch { _ => false }) && ag_is_busy(m.panes[0], "/h", false)
         // It ends, and the next one is started by hand.
         ag_identify(mut m.panes[0], "/h", [])
         ag_identify(mut m.panes[0], "/h", [ag_proc(8, 5, 8, 8, 1, "omp")])

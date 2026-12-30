@@ -852,13 +852,13 @@ priv fn ag_go_to_waiting(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u
 }
 
 /// Whether the agent in `p` must keep running. A title without a mark says nothing about it, then only
-/// Claude's own status does. Without the user asking, that has to say idle, or be missing for an agent
-/// that Xenoterm started itself.
+/// Claude's own status does. Without the user asking, that has to say idle. omp and pi have none, so one
+/// that Xenoterm started itself may sleep without it.
 priv fn ag_is_busy(p: BtPaneEntry, home: str, asked: bool) -> bool needs { std.sys.Fs } {
     let mark = sb_title_state(p.title).0
     if mark == .Working { return true }
     let status = if p.agent == .Some(.Claude) { ag_claude_field(home, p.agent_pid, "status") } else { "" }
-    status == "busy" || !asked && mark == .None && status != "idle" && !(p.own_agent && status.is_empty())
+    status == "busy" || !asked && mark == .None && status != "idle" && !(p.own_agent && p.agent != .Some(.Claude))
 }
 
 /// Stops the agent of a tab and keeps the tab. Returns why it did not, or an empty string. `asked`
