@@ -40,7 +40,10 @@ priv fn sb_is_glass(cfg: BtConfig, platform: ui.terminal.HostPlatform) -> bool {
 
 /// Whether a point is over the top bar or the sidebar instead of a terminal.
 priv fn bt_in_chrome(m: BtWinModel, x: f32, y: f32) -> bool {
-    y < bt_chrome_bar_height(m) || x < bt_sidebar_w(m)
+    // A drag can leave the window, so a hidden bar or sidebar must not claim negative positions.
+    let bar_h = bt_chrome_bar_height(m)
+    let side_w = bt_sidebar_w(m)
+    bar_h > 0.0 && y < bar_h || side_w > 0.0 && x < side_w
 }
 
 priv fn sb_on_grip(m: BtWinModel, x: f32, y: f32) -> bool {
@@ -208,6 +211,12 @@ priv struct SbLook {
     idle: ui.Color,
     /// Theme foreground, laid over the ground in thin veils for rows, the field and the edge.
     veil: ui.Color,
+    /// Light veils look much stronger on a dark ground than dark ones on a light ground.
+    veil_scale: f32,
+}
+
+priv fn sb_veil(look: SbLook, a: f32) -> ui.Color {
+    look.veil.with_alpha(a * look.veil_scale)
 }
 
 priv fn sb_look(m: BtWinModel, pal: ChPalette) -> SbLook {
@@ -226,15 +235,16 @@ priv fn sb_look(m: BtWinModel, pal: ChPalette) -> SbLook {
         working: ui.terminal.srgb_to_ui(m.theme.ansi[3], 1.0),
         idle: ui.terminal.srgb_to_ui(m.theme.ansi[2], 1.0),
         veil: fg,
+        veil_scale: if pal.is_dark { 0.3 } else { 1.0 },
     }
 }
 
 /// Row fills that let the ground, and any glass under it, show through.
 priv fn sb_row_fills(look: SbLook, selected: bool) -> ui.Style {
     ui.Style {
-        bg: .Some(if selected { look.veil.with_alpha(0.12) } else { ui.Color.clear() }),
-        hover_bg: .Some(look.veil.with_alpha(if selected { 0.15 } else { 0.06 })),
-        pressed_bg: .Some(look.veil.with_alpha(0.18)),
+        bg: .Some(if selected { sb_veil(look, 0.12) } else { ui.Color.clear() }),
+        hover_bg: .Some(sb_veil(look, if selected { 0.15 } else { 0.06 })),
+        pressed_bg: .Some(sb_veil(look, 0.18)),
     }
 }
 
@@ -305,8 +315,8 @@ priv fn sb_draw_search(mut v: ui.View<BtMsg>, look: SbLook, query: Option<str>, 
         v.row("search", ui.Box {
             w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0),
             style: v.style(ui.Style {
-                bg: .Some(look.veil.with_alpha(0.06)), corners: .Squircle, radius: 8.0, clip_children: true,
-                border: .Some(if query is .Some(_) { look.accent.with_alpha(0.7) } else { look.veil.with_alpha(0.10) }), border_w: HAIRLINE_PT,
+                bg: .Some(sb_veil(look, 0.06)), corners: .Squircle, radius: 8.0, clip_children: true,
+                border: .Some(if query is .Some(_) { look.accent.with_alpha(0.7) } else { sb_veil(look, 0.10) }), border_w: HAIRLINE_PT,
             }),
         }) { mut v =>
             v.on_click(BtMsg.OpenSearch)
@@ -374,7 +384,7 @@ priv fn bt_draw_sidebar(m: BtWinModel, pal: ChPalette, width: f32, top: f32, mut
                 }
             }
         }
-        v.rect("edge", ui.Box { w: .Fixed { pt: HAIRLINE_PT }, h: .Fill, style: v.style(ui.Style { bg: .Some(look.veil.with_alpha(0.14)) }) })
+        v.rect("edge", ui.Box { w: .Fixed { pt: HAIRLINE_PT }, h: .Fill, style: v.style(ui.Style { bg: .Some(sb_veil(look, 0.14)) }) })
         v.decorative()
     }
 }
