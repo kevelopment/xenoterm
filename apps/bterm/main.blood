@@ -82,6 +82,12 @@ priv extern service BtWinHostSys {
     fn system_hotkey(key_code: u64, mods: u64) -> u64 = "blood_mac_system_hotkey"
     @target(os: "macos")
     fn show_menu(host: u64, wire: [u8], x16: i64, y16: i64, on_tick: Option<std.ffi.CFn<ui.LiveEventCAbi>>, ctx: u64) -> u64 = "blood_mac_show_menu"
+    @target(os: "macos")
+    fn keep_awake(on: u64, lid: u64) -> u64 = "xeno_keep_awake"
+    @target(os: "macos")
+    fn has_lid() -> u64 = "xeno_has_lid"
+    @target(os: "macos")
+    fn lid_guard(pid: u64) -> u64 = "xeno_lid_guard"
     @c_symbol("xeno_menu_tick")
     fn menu_tick() -> std.ffi.CFn<ui.LiveEventCAbi>
 }
@@ -2131,6 +2137,7 @@ priv struct BtApp {
     quit_prompted_this_tick: bool = false,
     quitting: bool = false,
     priv dock_badge: u64 = 0,
+    priv awake: AwState = AwState {},
     /// Whether this run saves its tabs, and what it saved last.
     priv keeps_tabs: bool = false,
     priv saved_tabs: str = "",
@@ -5307,6 +5314,17 @@ priv fn bt_handle_msg(
             bt_persist_field(mut app, win_id, "sleep_after_minutes", bt_fmt_u64_toml(app.cfg.sleep_after_minutes), false, now_ns)
             bt_apply_config_all(mut app, mux, now_ns, false)
         }
+        .SetKeepAwake(mode) => {
+            app.cfg.keep_awake = mode
+            bt_persist_field(mut app, win_id, "keep_awake", cfg_keep_awake_str(mode), true, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleKeepAwakeLid => {
+            if app.cfg.keep_awake == .Never { return }
+            app.cfg.keep_awake_lid = !app.cfg.keep_awake_lid
+            bt_persist_field(mut app, win_id, "keep_awake_lid", if app.cfg.keep_awake_lid { "true" } else { "false" }, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
         .CloseTab(idx) => bt_request_close_tab(mut app, win_id, idx, mux, now_ns),
         .NewTab => bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns),
         .OpenSettings => bt_exec_action(mut app, win_id, BtAction.OpenSettings, mux, now_ns),
@@ -7430,6 +7448,7 @@ priv fn bt_run_app_inner(
             bt_sync_system_theme(mut app, mux, post_ns)
             let target_id: u64 = if app.focused_win_id != 0u64 { app.focused_win_id } else { app.wins[0u64].model.win_id }
             bt_reload_config(mut app, target_id, mux, post_ns, false)
+            aw_tick(mut app, post_ns)
             if app.quitting || app.wins.len() == 0u64 {
                 break
             }
@@ -7647,6 +7666,7 @@ pub fn main() -> u8 {
                     std.sys.Process.ignore_sigpipe()
                     let words: Vec<str> = std.os.args()
                     if words.len() == 1 && words[0] == "--index-sessions" { return ss_index_main() }
+                    if words.len() == 2 && words[0] == "--lid-guard" { return aw_guard_main(words[1]) }
                     let parsed: DmArgs = dm_parse_args(words)
                     if (parsed.error is .None) && (parsed.show_help || parsed.show_version || (parsed.screenshot is .Some(_))) {
                         bt_win_attach_parent_console(.All)

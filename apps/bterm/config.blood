@@ -29,6 +29,16 @@ priv enum BtAppearance {
     System,
 }
 
+/// When the computer is kept from sleeping.
+@derive(Copy, Eq, Show)
+priv enum BtKeepAwake {
+    Never,
+    /// While an agent works.
+    Working,
+    /// While an agent session is open, working or not.
+    Sessions,
+}
+
 @derive(Eq, Show)
 priv struct BtKeybind {
     priv chord: str,
@@ -71,6 +81,9 @@ priv struct BtConfig {
     priv restore_tabs: bool = true,
     /// Minutes an agent may sit idle in the background before it is put to sleep, 0 for never.
     priv sleep_after_minutes: u64 = 0,
+    priv keep_awake: BtKeepAwake = .Never,
+    /// Closing the lid does not end it either (Mac laptops); only matters while `keep_awake` is on.
+    priv keep_awake_lid: bool = false,
     priv keys: Vec<BtKeybind> = [],
 }
 
@@ -161,6 +174,26 @@ priv fn cfg_appearance_str(appearance: BtAppearance) -> str {
         .Light => "light",
         .Dark => "dark",
         .System => "system",
+    }
+}
+
+priv fn cfg_parse_keep_awake(raw: str) -> Option<BtKeepAwake> {
+    if raw.eq_ignore_ascii_case("never") {
+        .Some(.Never)
+    } else if raw.eq_ignore_ascii_case("working") {
+        .Some(.Working)
+    } else if raw.eq_ignore_ascii_case("sessions") {
+        .Some(.Sessions)
+    } else {
+        .None
+    }
+}
+
+priv fn cfg_keep_awake_str(mode: BtKeepAwake) -> str {
+    match mode {
+        .Never => "never",
+        .Working => "working",
+        .Sessions => "sessions",
     }
 }
 
@@ -336,6 +369,16 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "sleep_after_minutes" => if cfg_parse_toml_f32(val, key, 0.0, 10080.0, mut warnings) is .Some(v) {
             cfg.sleep_after_minutes = v.to_u64()
+        },
+        "keep_awake" => match val {
+            .Str(s) => match cfg_parse_keep_awake(s) {
+                .Some(mode) => cfg.keep_awake = mode,
+                .None => warnings.push("invalid value for keep_awake: expected never, working, or sessions"),
+            },
+            _ => warnings.push("invalid value for keep_awake: expected string"),
+        },
+        "keep_awake_lid" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.keep_awake_lid = v
         },
         "quick_terminal_hotkey" => match val {
             .Str(v) => cfg.quick_terminal_hotkey = v.clone(),
@@ -953,6 +996,8 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         sidebar_width,
         restore_tabs,
         sleep_after_minutes,
+        keep_awake,
+        keep_awake_lid,
         keys,
     } = cfg
     let BtConfig {
@@ -985,6 +1030,8 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         sidebar_width: d_sidebar_width,
         restore_tabs: d_restore_tabs,
         sleep_after_minutes: d_sleep_after_minutes,
+        keep_awake: d_keep_awake,
+        keep_awake_lid: d_keep_awake_lid,
         keys: d_keys,
     } = defaults
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if include_defaults { 512u64 } else { 128u64 })
@@ -1079,6 +1126,12 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || sleep_after_minutes != d_sleep_after_minutes {
         cfg_push_kv_u64(mut out, "sleep_after_minutes", sleep_after_minutes)
+    }
+    if include_defaults || keep_awake != d_keep_awake {
+        cfg_push_kv_str(mut out, "keep_awake", cfg_keep_awake_str(keep_awake))
+    }
+    if include_defaults || keep_awake_lid != d_keep_awake_lid {
+        cfg_push_kv_bool(mut out, "keep_awake_lid", keep_awake_lid)
     }
     if include_defaults {
         if keys.len() > 0u64 {

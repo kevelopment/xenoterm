@@ -1,0 +1,115 @@
+/// Keeps the computer awake while agents are active (`namespace bterm`), macOS only.
+/// `mac/awake_mac.c` talks to the system and explains how closing the lid is handled.
+namespace bterm
+
+/// How long it lasts after the last activity, so that the pause between two turns does not end it.
+priv const AW_GRACE_NS: u64 = 60_000_000_000
+/// Bits of `BtWinHostSys.keep_awake`: what the system granted.
+priv const AW_AWAKE: u64 = 1
+priv const AW_LID: u64 = 2
+
+@derive(Copy, Eq, Show)
+priv struct AwState {
+    /// Last time an agent was active enough for the setting, 0 for never.
+    priv busy_ns: u64 = 0,
+    /// What was asked of the system last.
+    priv on: bool = false,
+    priv lid: bool = false,
+    priv has_lid: Option<bool> = .None,
+}
+
+/// Whether what runs in `p` counts for `mode`. An agent that waits for an answer does not work, or one
+/// question would keep the computer awake all night. `at_prompt` tells that the shell has the terminal
+/// back, whatever the title still says.
+priv fn aw_counts(mode: BtKeepAwake, p: BtPaneEntry, at_prompt: bool) -> bool {
+    if !p.running || at_prompt { return false }
+    let state = sb_pane_state(p)
+    match mode {
+        .Never => false,
+        .Working => state == .Working && !p.blocked,
+        .Sessions => state != .None && state != .Asleep,
+    }
+}
+
+/// The state that follows from whether an agent is active at `now_ns`.
+priv fn aw_next(was: AwState, cfg: BtConfig, busy: bool, now_ns: u64) -> AwState {
+    let next = was
+    if busy { next.busy_ns = now_ns }
+    if cfg.keep_awake == .Never { next.busy_ns = 0 }
+    next.on = next.busy_ns != 0 && now_ns.saturating_sub(next.busy_ns) < AW_GRACE_NS
+    next.lid = next.on && cfg.keep_awake_lid && was.has_lid == .Some(true)
+    next
+}
+
+priv fn aw_busy(app: BtApp) -> bool needs { pty.PtySys } {
+    if app.cfg.keep_awake == .Never { return false }
+    for win in app.wins {
+        for p in win.model.panes {
+            if !aw_counts(app.cfg.keep_awake, p, false) { continue }
+            // Only asked for a pane that would count. A remote one has no shell here.
+            if p.shell_pid == 0 || ag_job(p.shell_pid) != 0 { return true }
+        }
+    }
+    false
+}
+
+/// Runs with the config check twice a second and only calls the system when something changes.
+priv fn aw_tick(mut app: BtApp, now_ns: u64) needs { BtWinHostSys, pty.PtySys } {
+    if !(std.os.target() is .MacOs) { return }
+    if app.awake.has_lid is .None { app.awake.has_lid = .Some(BtWinHostSys.has_lid() != 0) }
+    let was = app.awake
+    let next = aw_next(was, app.cfg, aw_busy(app), now_ns)
+    app.awake = next
+    if next.on != was.on || next.lid != was.lid {
+        let got = BtWinHostSys.keep_awake(if next.on { 1 } else { 0 }, if next.lid { 1 } else { 0 })
+        let refused = if next.on && (got & AW_AWAKE) == 0 {
+            "macOS did not let Xenoterm keep the computer awake"
+        } else if next.lid && (got & AW_LID) == 0 {
+            "The computer will still sleep when the lid is closed"
+        } else {
+            ""
+        }
+        if !refused.is_empty() && app.wins.len() > 0 {
+            let win_id = if app.focused_win_id != 0 { app.focused_win_id } else { app.wins[0].model.win_id }
+            bt_set_toast(mut app, win_id, refused, now_ns)
+        }
+    }
+    let has_lid = next.has_lid == .Some(true)
+    for wi in 0..app.wins.len() {
+        if app.wins[wi].model.kept_awake == next.on && app.wins[wi].model.has_lid == has_lid { continue }
+        app.wins[wi].model.kept_awake = next.on
+        app.wins[wi].model.has_lid = has_lid
+        app.wins[wi].model.dirty = true
+    }
+}
+
+/// Entry point of `xeno --lid-guard <pid>`, a child process of the app.
+priv fn aw_guard_main(pid: str) -> u8 needs { BtWinHostSys } {
+    if !(std.os.target() is .MacOs) { return 2 }
+    let n: u64 = try { std.num.parse_u64(pid)? } catch { _ => return 2 }
+    BtWinHostSys.lid_guard(n).to_u8()
+}
+
+priv fn aw_draw_settings(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<BtMsg>) {
+    let mode = m.cfg.keep_awake
+    v.col("awake", ui.Box.col(6.0)) { mut v =>
+        ch_section_label(mut v, pal, "Sleep")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            let opts: [SegOption; 3] = [
+                SegOption { label: "Never", selected: mode == .Never, msg: .SetKeepAwake(.Never) },
+                SegOption { label: "While agents work", selected: mode == .Working, msg: .SetKeepAwake(.Working) },
+                SegOption { label: "While sessions are open", selected: mode == .Sessions, msg: .SetKeepAwake(.Sessions) },
+            ]
+            ch_settings_segments(mut v, "keep_awake", pal, "Keep computer awake", opts,
+                if mode == .Never { "" } else if m.kept_awake { "Awake now" } else { "Not needed right now" },
+                if width < 520.0 { .Stacked } else { .Inline })
+            if mode == .Never || !m.has_lid { return }
+            ch_inset_divider(mut v, "before_lid", pal)
+            ch_settings_toggle(mut v, "keep_awake_lid", pal, "Also with the lid closed", m.cfg.keep_awake_lid, .ToggleKeepAwakeLid, 16.0)
+            v.text_box("lid_hint", "Gets hot in a bag and can empty the battery.", .Fill, .Hug, v.style(ui.Style {
+                color: .Some(ch_quiet(pal)), font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+                pad: ui.Insets { left: SETTINGS_ROW_PADDING_PT + 16.0, top: 0.0, right: SETTINGS_ROW_PADDING_PT, bottom: 10.0 },
+            }))
+        }
+    }
+}

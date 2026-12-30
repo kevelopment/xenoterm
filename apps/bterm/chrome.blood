@@ -212,6 +212,8 @@ priv enum BtMsg {
     ToggleConfirmRemember,
     ToggleRestoreTabs,
     StepSleepAfter(i32),
+    SetKeepAwake(BtKeepAwake),
+    ToggleKeepAwakeLid,
     SleepTab(u64),
     NextWaiting,
     ToggleBellVisual,
@@ -333,6 +335,9 @@ priv struct BtWinModel {
     /// Recorder of the global hotkey, and what the key of that hotkey types on the current layout.
     priv hk: HkRecorder = HkRecorder {},
     priv hk_label: u32 = 0,
+    /// Whether this Mac has a lid, and whether Xenoterm keeps it awake right now.
+    priv has_lid: bool = false,
+    priv kept_awake: bool = false,
 }
 
 /// Compact theme snapshot carried across chrome draw helpers.
@@ -3156,6 +3161,7 @@ priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, width: f32, mut v: u
                 .StepSleepAfter(-1), .StepSleepAfter(1))
         }
     }
+    if m.platform is .MacOs { aw_draw_settings(m, pal, width, mut v) }
     v.col("bell", ui.Box.col(6.0)) { mut v =>
         ch_section_label(mut v, pal, "Bell")
         v.col("rows", ch_group_box(mut v, pal)) { mut v =>
