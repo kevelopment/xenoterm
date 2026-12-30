@@ -2112,6 +2112,8 @@ priv struct BtApp {
     next_win_id: u64 = 1u64,
     next_mux_id: u64 = 1u64,
     hotkey_win_id: u64 = 0u64,
+    /// The hotkey registered last. A recording or a closed window releases it but keeps this, so
+    /// `bt_sync_hotkey` can tell a hotkey that was turned off from one that never was on.
     hotkey_raw: str,
     hotkey_needs_sync: bool = false,
     /// Window recording a new hotkey, 0 for none. Nothing is registered meanwhile.
@@ -3750,7 +3752,6 @@ priv fn bt_close_window_force(
     if was_hotkey_win {
         let _ = app.wins[wi].sh.unregister_hotkey(bt_QUICK_HOTKEY_ID.to_u32())
         app.hotkey_win_id = 0u64
-        app.hotkey_raw = ""
     }
     bt_sync_mux_hosts(app, mux, win_id)
     let removed_mux: Vec<u64> = Vec.new<u64>()
@@ -4274,21 +4275,19 @@ priv fn bt_toggle_quick_terminal(
 priv fn bt_release_hotkey(mut app: BtApp) needs { ui.WindowHost } {
     let old_id: u64 = app.hotkey_win_id
     app.hotkey_win_id = 0u64
-    app.hotkey_raw = ""
     if old_id == 0u64 { return }
     if bt_find_win_idx(app.wins.view_of(), old_id) is .Some(wi) {
         let _ = app.wins[wi].sh.unregister_hotkey(bt_QUICK_HOTKEY_ID.to_u32())
     }
 }
 
-/// `quiet` leaves reporting a failure to the caller, who finds `hotkey_raw` unchanged.
+/// `quiet` leaves reporting a failure to the caller, who finds another `hotkey_raw`.
 priv fn bt_sync_hotkey(
     mut app: BtApp,
     mux: view BtMux,
     now_ns: u64,
     quiet: bool = false,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    let prev_needs_sync: bool = app.hotkey_needs_sync
     app.hotkey_needs_sync = false
     // A recording gets the keys first and asks for this again when it ends.
     if app.is_headless || app.quitting || app.hk_win_id != 0 {
@@ -4300,8 +4299,9 @@ priv fn bt_sync_hotkey(
     {
         return
     }
-    let had_hotkey: bool = app.hotkey_win_id != 0u64 || app.hotkey_raw.len() > 0u64 || prev_needs_sync
+    let had_hotkey: bool = !app.hotkey_raw.is_empty()
     bt_release_hotkey(mut app)
+    app.hotkey_raw = ""
     if want.is_empty() {
         if had_hotkey && bt_find_quick_win_id(app.wins.view_of()) is .Some(qid) {
             if bt_find_win_idx(app.wins.view_of(), qid) is .Some(qwi) {

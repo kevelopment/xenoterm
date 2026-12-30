@@ -287,3 +287,65 @@ test "a recorded or cleared hotkey is saved and read back" {
     }
     }
 }
+
+test "a recording closes a hidden Quick Terminal only when it turns the hotkey off" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { tls.Disabled } {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for hotkey in ["", "ctrl+grave"] {
+            for way in 0u64..13u64 {
+                let .Some(app) = hkt_app(hotkey) else { assert false; return }
+                defer bt_consume_app(move app)
+                // A second window, so that closing the first one does not quit, and the hidden Quick Terminal.
+                for id in 2u64..4u64 {
+                    let .Some(win) = dmtm_bt_multi_win() else { assert false; return }
+                    win.sh.close()
+                    win.sh = ui.Window.open(800.0, 600.0, "", .Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+                    win.model.win_id = id
+                    win.model.is_quick = id == 3
+                    win.visible = id == 2
+                    app.wins.push(move win)
+                }
+                bt_sync_hotkey(mut app, mux, 1000)
+                bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000)
+                assert app.hk_win_id == 1 && app.hotkey_win_id == 0
+                let turned_off = false
+                if way == 0 { hkt_send(mut app, hkt_ev(0, ui.engine.HOST_KEY_ESCAPE, 53), mux) }
+                if way == 1 { hkt_send(mut app, dmtm_host_event(ui.engine.EV_BLUR, 0, 0, 0), mux) }
+                if way == 2 { hkt_send(mut app, dmtm_host_event(ui.engine.EV_DOWN, 0, 16, 16), mux) }
+                if way == 3 { bt_handle_msg(mut app, 1u64, .CloseOverlay, mux, 1000) }
+                if way == 4 { bt_handle_msg(mut app, 1u64, .SettingsTab(.Appearance), mux, 1000) }
+                if way == 5 { bt_handle_msg(mut app, 1u64, .RecordHotkey, mux, 1000) }
+                if way == 6 { bt_close_window_force(mut app, 1u64, mux) }
+                // Refused: used by this app, used by macOS, not registered.
+                if way == 7 { hkt_send(mut app, hkt_ev(HKT_CMD, 113, 12), mux); hkt_save(mut app, false, mux) }
+                if way == 8 { hkt_send(mut app, hkt_ev(HKT_CMD, 96, 50), mux); hkt_save(mut app, true, mux) }
+                if way == 9 {
+                    let bad = BtChord { key: 43, ctrl: true, alt: false, shift: false, super_key: false }
+                    hk_save(mut app, 1u64, HkPress { chord: bad, typed: bad }, false, mux, 1000)
+                }
+                if way == 10 { hkt_send(mut app, hkt_ev(HKT_OPT, 96, 50), mux); hkt_save(mut app, false, mux) }
+                if way == 11 {
+                    hkt_send(mut app, hkt_ev(0, ui.engine.HOST_KEY_BACKSPACE, 51), mux)
+                    turned_off = !hotkey.is_empty()
+                }
+                // The config file loses the hotkey during the recording.
+                if way == 12 {
+                    app.cfg.quick_terminal_hotkey = ""
+                    bt_sync_hotkey(mut app, mux, 1000)
+                    assert bt_find_quick_win_id(app.wins.view_of()) is .Some(_)
+                    hkt_send(mut app, hkt_ev(0, ui.engine.HOST_KEY_ESCAPE, 53), mux)
+                    turned_off = !hotkey.is_empty()
+                }
+                bt_reconcile_hotkey_and_liveness(mut app, mux, 1000)
+                assert app.hk_win_id == 0 && !app.quitting
+                assert (bt_find_quick_win_id(app.wins.view_of()) is .None) == turned_off
+                let want = if way == 10 { "opt+grave" } else if way > 10 { "" } else { hotkey.clone() }
+                assert app.hotkey_raw == want && (app.hotkey_win_id != 0) == !want.is_empty()
+            }
+        }
+    }
+    }
+}

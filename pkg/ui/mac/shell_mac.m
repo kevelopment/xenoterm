@@ -4504,7 +4504,8 @@ uint64_t blood_mac_system_hotkey(uint64_t key_code, uint64_t mods) {
                 || [item[(__bridge id)kHISymbolicHotKeyCode] unsignedLongLongValue] != key_code
                 || (have & all) != want) continue;
             // Function and arrow keys always carry the Globe flag. On other keys it is a different chord.
-            if ((have & kEventKeyModifierFnMask) == 0 || key_code >= 96uLL) return 1;
+            const bool f17_to_f20 = key_code == 64uLL || key_code == 79uLL || key_code == 80uLL || key_code == 90uLL;
+            if ((have & kEventKeyModifierFnMask) == 0 || key_code >= 96uLL || f17_to_f20) return 1;
         }
     }
     return 0;
