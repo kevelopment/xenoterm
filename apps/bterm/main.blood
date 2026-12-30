@@ -415,6 +415,12 @@ priv fn dm_measure_metrics(sh: ui.Window, defaults: ui.terminal.CellMetrics, is_
     }
 }
 
+/// Binds the real bold or italic of the family in slot `base`, however the family names it.
+/// Only CoreText can look a style up like this.
+priv fn bt_bind_sibling(mut sh: ui.Window, slot: u8, style: str, base: u8) -> bool needs { ui.WindowHost } {
+    (std.os.target() is .MacOs) && sh.font(slot, style, base)
+}
+
 priv fn dm_try_bind_bold(mut sh: ui.Window) -> u8 needs { ui.WindowHost } {
     if std.os.windows() {
         if sh.font(ui.FACE_USER, "Cascadia Mono", 3) { return ui.FACE_USER }
@@ -425,6 +431,7 @@ priv fn dm_try_bind_bold(mut sh: ui.Window) -> u8 needs { ui.WindowHost } {
         if sh.font(ui.FACE_USER, "monospace", 3) { return ui.FACE_USER }
         return ui.FACE_MONO
     }
+    if bt_bind_sibling(mut sh, ui.FACE_USER, "@bold", ui.FACE_MONO) { return ui.FACE_USER }
     if sh.font(ui.FACE_USER, "SF Mono", 3u8) { return ui.FACE_USER }
     if sh.font(ui.FACE_USER, "Menlo", 3u8) { return ui.FACE_USER }
     if sh.font(ui.FACE_USER, "DejaVu Sans Mono", 3u8) { return ui.FACE_USER }
@@ -441,6 +448,7 @@ priv fn dm_try_bind_italic(mut sh: ui.Window) -> u8 needs { ui.WindowHost } {
         if sh.font(slot, "Consolas-Italic", 0) { return slot }
         return ui.FACE_MONO
     }
+    if bt_bind_sibling(mut sh, slot, "@italic", ui.FACE_MONO) { return slot }
     if sh.font(slot, "SFMono-RegularItalic", 0u8) { return slot }
     if sh.font(slot, "Menlo-Italic", 0u8) { return slot }
     if sh.font(slot, "DejaVuSansMono-Oblique", 0u8) { return slot }
@@ -456,6 +464,7 @@ priv fn dm_try_bind_bold_italic(mut sh: ui.Window) -> u8 needs { ui.WindowHost }
         if sh.font(slot, "Consolas-BoldItalic", 0) { return slot }
         return ui.FACE_MONO
     }
+    if bt_bind_sibling(mut sh, slot, "@bold italic", ui.FACE_MONO) { return slot }
     if sh.font(slot, "SFMono-BoldItalic", 0u8) { return slot }
     if sh.font(slot, "Menlo-BoldItalic", 0u8) { return slot }
     if sh.font(slot, "DejaVuSansMono-BoldOblique", 0u8) { return slot }
@@ -1534,6 +1543,7 @@ priv fn dm_run_single(parsed: DmArgs) -> u8
     pane.bold_face = bold_face
     pane.italic_face = italic_face
     pane.bold_italic_face = bold_italic_face
+    bt_fit_faces(mut pane, sh)
     pane.color_emoji_icons = sh.has_cap(ui.CAP_ICONS)
 
     let now0: u64 = std.sys.Clock.now()
@@ -2423,14 +2433,30 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
         let is_linux_mono = std.os.linux() && std.text.eq_ignore_ascii_case(want, "monospace")
         if !want.is_empty() && !is_linux_mono {
             let reg: u8 = if win.sh.font(bt_FACE_REG_CUSTOM, want, 0u8) { bt_FACE_REG_CUSTOM } else { ui.FACE_MONO }
-            let bold: u8 = if win.sh.font(ui.FACE_USER, want, 3u8) { ui.FACE_USER } else { dm_try_bind_bold(mut win.sh) }
+            let bold: u8 = if reg == ui.FACE_MONO {
+                dm_try_bind_bold(mut win.sh)
+            } else if bt_bind_sibling(mut win.sh, ui.FACE_USER, "@bold", reg) {
+                ui.FACE_USER
+            } else {
+                // A family without a bold of its own may ship it as a separate one.
+                let named: u8 = bt_try_bind_family_style(mut win.sh, ui.FACE_USER, want, "Bold", "SemiBold", ui.FACE_MONO)
+                if named != ui.FACE_MONO || win.sh.font(ui.FACE_USER, want, 3u8) { ui.FACE_USER } else { dm_try_bind_bold(mut win.sh) }
+            }
             let italic: u8 = if reg == ui.FACE_MONO {
                 let tried: u8 = bt_try_bind_family_style(mut win.sh, ui.FACE_USER + 1u8, want, "Italic", "Oblique", ui.FACE_MONO)
                 if tried == ui.FACE_MONO { dm_try_bind_italic(mut win.sh) } else { tried }
+            } else if bt_bind_sibling(mut win.sh, ui.FACE_USER + 1u8, "@italic", reg) {
+                ui.FACE_USER + 1u8
             } else {
                 bt_try_bind_family_style(mut win.sh, ui.FACE_USER + 1u8, want, "Italic", "Oblique", reg)
             }
-            let bold_italic: u8 = bt_try_bind_family_style(mut win.sh, ui.FACE_USER + 2u8, want, "BoldItalic", "BoldOblique", bold)
+            let bold_italic: u8 = if reg == ui.FACE_MONO {
+                dm_try_bind_bold_italic(mut win.sh)
+            } else if bt_bind_sibling(mut win.sh, ui.FACE_USER + 2u8, "@bold italic", reg) {
+                ui.FACE_USER + 2u8
+            } else {
+                bt_try_bind_family_style(mut win.sh, ui.FACE_USER + 2u8, want, "BoldItalic", "BoldOblique", bold)
+            }
             win.reg_face = reg
             win.bold_face = bold
             win.italic_face = italic
@@ -2468,6 +2494,25 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
         }
     }
     true
+}
+
+/// Compares the advance of the bold and italic faces with the regular one. A fallback from another
+/// family is often narrower or wider.
+priv fn bt_fit_faces(mut state: ui.terminal.PaneState, sh: ui.Window) needs { ui.WindowHost } {
+    let ligatures: bool = state.mono_face != ui.FACE_MONO
+    let size: f32 = state.font_size_pt
+    let base: f32 = sh.measure_text("MMMMMMMMMM", size, state.mono_face, "")
+    state.bold_fit = bt_face_fit(sh.measure_text("MMMMMMMMMM", size, state.bold_face, "") / base, ligatures)
+    state.italic_fit = bt_face_fit(sh.measure_text("MMMMMMMMMM", size, state.italic_face, "") / base, ligatures)
+    state.bold_italic_fit = bt_face_fit(sh.measure_text("MMMMMMMMMM", size, state.bold_italic_face, "") / base, ligatures)
+}
+
+priv fn bt_face_fit(advance: f32, ligatures: bool) -> ui.terminal.FaceFit {
+    // Below this a 500 column line stays within a quarter pixel, the finest step glyphs are placed at.
+    if !std.f32.is_finite(advance) || !(advance > 0.0) || std.f32.abs(advance - 1.0) < 0.00003 {
+        return ui.terminal.FaceFit {}
+    }
+    ui.terminal.FaceFit { advance, ligatures }
 }
 
 priv fn bt_measure_metrics(
@@ -3081,6 +3126,7 @@ priv fn bt_apply_config_to_win(
             metrics,
             do_measure,
         )
+        if do_measure { bt_fit_faces(mut win.model.panes[i].state, win.sh) }
         i += 1u64
     }
     win.model.dirty = true
@@ -3412,6 +3458,7 @@ priv fn bt_spawn_pane(
     state.bold_face = bold_face
     state.italic_face = italic_face
     state.bold_italic_face = bold_italic_face
+    bt_fit_faces(mut state, app.wins[wi].sh)
     state.color_emoji_icons = app.wins[wi].sh.has_cap(ui.CAP_ICONS)
     let mode: DmMode = if app.is_demo {
         DmMode.Demo

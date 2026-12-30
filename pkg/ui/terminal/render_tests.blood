@@ -2274,3 +2274,61 @@ test "Active Find splits a contiguous run, choosing contrasting ink below the bl
     assert has_text_run(scene, shell, "before")
     assert has_text_run(scene, shell, "after")
 }
+
+/// Every glyph `text` puts on row 0 as `(byte, x)`, for a face whose own advance is `advance` points.
+priv fn rnt_glyph_xs(text: str, fit: FaceFit, advance: f32) -> Vec<(u8, f32)> {
+    let pane = PaneState.new(2, 60, .Dark)
+    pane.bold_face = ui.FACE_USER
+    pane.bold_fit = fit
+    rnt_feed(mut pane, "\x1b[?25l${text}")
+    let scene = ui.Scene.open<u8>(256, 600.0, 60.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(RntApp { pane: move pane }, mut shell, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let bytes = scene.slab.v.decl.bytes.view_of()
+    let out: Vec<(u8, f32)> = []
+    for run in shell.core.fb.runs {
+        let x: f32 = std.simd.f32x4.to_array(run.rect)[0]
+        for i in 0..run.byte_len.to_u64() {
+            let b: u8 = bytes[run.byte_off.to_u64() + i]
+            if b != ' ' { out.push((b, x + i.to_f32() * advance)) }
+        }
+    }
+    out
+}
+
+test "bold glyphs keep their cells wherever a selection splits the line" {
+    let cell: f32 = PaneState.new(2, 60, .Dark).metrics.cell_w
+    let text = "Bold heading, a => b, 42 items"
+    let n = text.len()
+    for ratio in [1.0f32, 0.974, 1.05] {
+        let fit = FaceFit { advance: ratio, ligatures: false }
+        let whole = rnt_glyph_xs("\x1b[1m${text}", fit, cell * ratio)
+        assert whole.len() > 20
+        let origin: f32 = whole[0].1
+        for at in 0..n {
+            let split = rnt_glyph_xs("\x1b[1m${text[0..at]}\x1b[44m${text[at..n]}", fit, cell * ratio)
+            assert split.len() == whole.len()
+            let k: u64 = 0
+            for col in 0..n {
+                if text.byte(col) == ' ' { continue }
+                assert split[k].0 == text.byte(col)
+                assert std.f32.abs(split[k].1 - whole[k].1) < 0.01
+                assert std.f32.abs(split[k].1 - origin - col.to_f32() * cell) < 0.01
+                k += 1
+            }
+        }
+    }
+}
+
+test "a ligature in a face off the grid stays whole and centred over its cells" {
+    let cell: f32 = PaneState.new(2, 60, .Dark).metrics.cell_w
+    let fit = FaceFit { advance: 0.9, ligatures: true }
+    let xs = rnt_glyph_xs("\x1b[1ma => b", fit, cell * 0.9)
+    assert xs.len() == 4
+    let left: f32 = xs[1].1 - xs[0].1
+    let right: f32 = xs[3].1 - xs[2].1
+    assert std.f32.abs(xs[2].1 - xs[1].1 - cell * 0.9) < 0.01
+    assert std.f32.abs(left - right) < 0.01
+}

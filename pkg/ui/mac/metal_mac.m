@@ -1233,6 +1233,36 @@ static CTFontDescriptorRef family_desc(CFStringRef name, uint8_t w) {
     return found;
 }
 
+// The real face of `base`'s own family with exactly these bold and italic traits, or NULL when the
+// family has none. The only way to the styles of the system mono, which no name reaches.
+static CTFontDescriptorRef sibling_desc(UiMetal *m, uint8_t base, CTFontSymbolicTraits want) {
+    const CTFontSymbolicTraits mask = kCTFontBoldTrait | kCTFontItalicTrait;
+    CTFontRef from = copy_font(m, (uint16_t)(13u * 64u), base);
+    if (from && (want & kCTFontBoldTrait) && base == FACE_MONO) {
+        // The bold trait would answer the system mono with its semibold: start from the bold one.
+        @autoreleasepool {
+            CFRelease(from);
+#if TARGET_OS_IOS
+            from = (__bridge_retained CTFontRef)[UIFont monospacedSystemFontOfSize:13.0 weight:UIFontWeightBold];
+#else
+            from = (__bridge_retained CTFontRef)[NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightBold];
+#endif
+        }
+    }
+    CTFontRef to = from ? CTFontCreateCopyWithSymbolicTraits(from, 0.0, NULL, want, mask) : NULL;
+    CFStringRef fa = from ? CTFontCopyFamilyName(from) : NULL;
+    CFStringRef fb = to ? CTFontCopyFamilyName(to) : NULL;
+    CTFontDescriptorRef desc = NULL;
+    if (fa && fb && CFEqual(fa, fb) && (CTFontGetSymbolicTraits(to) & mask) == want) {
+        desc = CTFontCopyFontDescriptor(to);
+    }
+    if (fa) CFRelease(fa);
+    if (fb) CFRelease(fb);
+    if (to) CFRelease(to);
+    if (from) CFRelease(from);
+    return desc;
+}
+
 // The first face in the font file at `path` (.ttf, .otf, .ttc), or NULL when it is not one.
 static CTFontDescriptorRef file_desc(const uint8_t *path, uint64_t len) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, path, (CFIndex)len, false);
@@ -1252,10 +1282,17 @@ static CTFontDescriptorRef file_desc(const uint8_t *path, uint64_t len) {
 bool ui_metal_register_face(UiMetal *m, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
     if (!m || face < FACE_USER || face >= FACE_SLOTS || !spec || spec_len == 0 || spec_len > 4096) return false;
     if (memchr(spec, 0, (size_t)spec_len) != NULL) return false;
-    // A spec with a slash is a font file; any other is a family or PostScript name.
+    // A spec with a slash is a font file; `@` and "bold", "italic" or "bold italic" is that style of
+    // the face slot `weight`; any other is a family or PostScript name.
     bool is_path = memchr(spec, '/', (size_t)spec_len) != NULL;
     CTFontDescriptorRef desc = NULL;
-    if (is_path) {
+    if (spec[0] == '@') {
+        CTFontSymbolicTraits want = 0;
+        if (spec_len == 5u && memcmp(spec, "@bold", 5) == 0) want = kCTFontBoldTrait;
+        if (spec_len == 7u && memcmp(spec, "@italic", 7) == 0) want = kCTFontItalicTrait;
+        if (spec_len == 12u && memcmp(spec, "@bold italic", 12) == 0) want = kCTFontBoldTrait | kCTFontItalicTrait;
+        if (want != 0 && weight < FACE_SLOTS && weight != face) desc = sibling_desc(m, (uint8_t)weight, want);
+    } else if (is_path) {
         desc = file_desc(spec, spec_len);
     } else {
         CFStringRef name = CFStringCreateWithBytes(NULL, spec, (CFIndex)spec_len, kCFStringEncodingUTF8, false);

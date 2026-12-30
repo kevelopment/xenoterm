@@ -45,6 +45,15 @@ pub struct CellMetrics {
     scale_factor: f32 = 1.0,
 }
 
+/// How a bold or italic face sits on the cells of the regular one.
+@derive(Copy, Eq, Show)
+pub struct FaceFit {
+    /// Its advance relative to the regular face. At any value but 1.0 each glyph is placed on its own cell.
+    advance: f32 = 1.0,
+    /// The face may join punctuation into ligatures, which are then placed as a whole.
+    ligatures: bool = false,
+}
+
 /// Default monospace cell metrics used before a native window supplies font measurements.
 pub fn CellMetrics.default_mono() -> CellMetrics {
     CellMetrics {

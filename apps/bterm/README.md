@@ -147,6 +147,8 @@ blood build --dev bterm.main -o /tmp/bterm
 - **Shell integration:** enabled by default (`shell_integration = true`; disable in Settings or
   `config.toml`). Stages hooks for Zsh, Bash, and Fish under the user cache directory (skipped when
   `HOME` is unset or empty) for `OSC 133` prompt marks and `OSC 7` / `9;9` CWD tracking.
+- **Bold and italic:** the real faces of the regular font's own family, SF Mono by default. A family
+  without one keeps its nearest face. A face with another advance is placed cell by cell.
 - **Sizing (`--cols` / `--rows`):** interactive windows open hidden at an initial estimate,
   bind configured fonts, and call `Window.set_logical_size` once after measuring real monospace
   font metrics (applying `font_size`, `line_height`, `cell_width`, `padding_x`, and `padding_y`)

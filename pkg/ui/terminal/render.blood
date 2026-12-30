@@ -1113,6 +1113,12 @@ priv fn rn_emit_underline_span<Msg>(
     }
 }
 
+/// ASCII punctuation, which coding fonts join into ligatures such as `=>`.
+@inline(always)
+priv fn rn_may_ligate(b: u8) -> bool {
+    (b > 0x20u8 && b < 0x30u8) || (b > 0x39u8 && b < 0x41u8) || (b > 0x5Au8 && b < 0x61u8) || (b > 0x7Au8 && b < 0x7Fu8)
+}
+
 priv fn rn_emit_ascii_run<Msg>(
     mut v: ui.View<Msg>,
     run: vt.CellRun,
@@ -1121,6 +1127,7 @@ priv fn rn_emit_ascii_run<Msg>(
     text_h: f32,
     slide_y: f32,
     per_cell: bool,
+    fit: FaceFit,
     font: ui.Font,
     fg: vt.Rgb,
     block_cursor_col: Option<u64>,
@@ -1150,6 +1157,27 @@ priv fn rn_emit_ascii_run<Msg>(
                 rn_emit_text_at(mut v, vc.to_f32() * step_cw, step_cw * 2.0, text_h, slide_y, ch_txt, font, ink)
             }
             i += 1u64
+        }
+        return
+    }
+    // One run would drift off the cells here, and jump back wherever a selection splits it.
+    if fit.advance != 1.0 {
+        let i: u64 = 0u64
+        while i < limit {
+            let end: u64 = i + 1u64
+            if run.text.byte(i) != ' ' {
+                let ink: vt.Rgb = rn_effective_cell_ink(run.start_col + i, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override, active)
+                if fit.ligatures && rn_may_ligate(run.text.byte(i)) {
+                    while end < limit && rn_may_ligate(run.text.byte(end))
+                        && ink == rn_effective_cell_ink(run.start_col + end, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override, active)
+                    {
+                        end += 1u64
+                    }
+                }
+                let x: f32 = ((run.start_col + i).to_f32() + (end - i - 1u64).to_f32() * (1.0 - fit.advance) * 0.5) * step_cw
+                rn_emit_text_at(mut v, x, (end - i + 1u64).to_f32() * step_cw, text_h, slide_y, run.text[i..end], font, ink)
+            }
+            i = end
         }
         return
     }
@@ -1485,6 +1513,18 @@ priv fn rn_font_for_style(state: PaneState, style: vt.Style, size_pt: f32) -> ui
     }
 }
 
+priv fn rn_fit_for_face(state: PaneState, face: u8) -> FaceFit {
+    if face == state.mono_face {
+        FaceFit {}
+    } else if face == state.bold_face {
+        state.bold_fit
+    } else if face == state.italic_face {
+        state.italic_fit
+    } else {
+        state.bold_italic_fit
+    }
+}
+
 priv fn rn_format_find_counter(fb: FindBar) -> str {
     if fb.query.is_empty() { return "" }
     if fb.matches.is_empty() { return "0/0" }
@@ -1790,6 +1830,7 @@ priv fn rn_emit_row<Msg>(
                         text_h,
                         slide_y,
                         is_dw || (bidi is .Some(_)),
+                        rn_fit_for_face(state, font.face),
                         font,
                         fg,
                         block_cursor_col,

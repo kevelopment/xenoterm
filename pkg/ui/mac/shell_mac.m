@@ -4343,7 +4343,7 @@ uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64
     if (!s || !s->metal || face > 255u) return 0;
     bool ok;
     @autoreleasepool {
-        ok = ui_metal_register_face(s->metal, (uint32_t)face, spec, spec_len, (uint32_t)(weight > 3u ? 3u : weight));
+        ok = ui_metal_register_face(s->metal, (uint32_t)face, spec, spec_len, (uint32_t)(weight > 255u ? 255u : weight));
     }
     return ok ? 1u : 0u;
 }

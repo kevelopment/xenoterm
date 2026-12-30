@@ -2104,3 +2104,39 @@ test "bt_pane_takes_edit_key leaves Option chords to a program using kitty key r
     }
     }
 }
+
+test "bold and italic are the real faces of the regular font's family" {
+    if std.os.target() is .MacOs {
+        provide { ui.WindowHost } {
+            let sh = ui.Window.open(320.0, 200.0, "faces", .Dark, .Headless { scale: .Retina2x })
+            defer sh.close()
+            assert sh.is_open()
+            // Menlo, the old fallback, is narrower than the system mono: equal advances rule it out.
+            let regular: f32 = sh.measure_text("MMMMMMMMMM", 13.0, ui.FACE_MONO, "")
+            for face in [dm_try_bind_bold(mut sh), dm_try_bind_italic(mut sh), dm_try_bind_bold_italic(mut sh)] {
+                assert face != ui.FACE_MONO
+                assert sh.measure_text("MMMMMMMMMM", 13.0, face, "") == regular
+            }
+            // A family of its own: all three styles, whatever it calls them.
+            assert sh.font(bt_FACE_REG_CUSTOM, "Courier", 0)
+            let custom: f32 = sh.measure_text("MMMMMMMMMM", 13.0, bt_FACE_REG_CUSTOM, "")
+            assert custom != regular
+            for style in ["@bold", "@italic", "@bold italic"] {
+                assert bt_bind_sibling(mut sh, ui.FACE_USER, style, bt_FACE_REG_CUSTOM)
+                assert sh.measure_text("MMMMMMMMMM", 13.0, ui.FACE_USER, "") == custom
+            }
+            // One without styles must say so, not pass off another face.
+            assert sh.font(bt_FACE_REG_CUSTOM, "Monaco", 0)
+            for style in ["@bold", "@italic", "@bold italic", "@heavy"] {
+                assert !bt_bind_sibling(mut sh, ui.FACE_USER, style, bt_FACE_REG_CUSTOM)
+            }
+        }
+    }
+}
+
+test "bt_face_fit flags only a face that would leave its cells" {
+    assert bt_face_fit(1.0, true) == ui.terminal.FaceFit {}
+    assert bt_face_fit(1.00001, true) == ui.terminal.FaceFit {}
+    assert bt_face_fit(0.0, true) == ui.terminal.FaceFit {}
+    assert bt_face_fit(0.974, true) == ui.terminal.FaceFit { advance: 0.974, ligatures: true }
+}
