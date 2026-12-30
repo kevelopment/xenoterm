@@ -2,7 +2,9 @@
 /// Pure layout, title parsing and drawing. `main.blood` owns the files, processes and input.
 namespace bterm
 
+/// Distance from one row to the next, which includes the gap between them.
 priv const SB_ROW_PT: f32 = 44.0
+priv const SB_ROW_GAP_PT: f32 = 2.0
 /// Height of the search row below the strip, and of the strip itself where there is no top bar.
 priv const SB_SEARCH_PT: f32 = 44.0
 priv const SB_FIELD_PT: f32 = 28.0
@@ -173,6 +175,24 @@ priv fn sb_waiting(m: BtWinModel) -> u64 {
         if i != m.ws.active && sb_tab_state(m, i) == .Blocked { n += 1 }
     }
     n
+}
+
+/// Agent of a tab, awake or asleep, and empty for a plain shell.
+priv fn sb_agent(m: BtWinModel, i: u64) -> str {
+    let pane = m.ws.tabs[i].focused
+    let agent: Option<SsAgent> = if ag_find_dormant(m, pane) is .Some(di) {
+        m.dormant[di].saved.agent
+    } else if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
+        m.panes[pi].agent
+    } else {
+        .None
+    }
+    match agent { .Some(a) => ss_agent_label(a), .None => "" }
+}
+
+/// Joins the parts of a detail line that are not empty.
+priv fn sb_join(a: str, b: str) -> str {
+    if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "${a} · ${b}" }
 }
 
 /// Repository and branch of a tab, or its folder outside a repository.
@@ -366,7 +386,7 @@ priv fn sb_row_fills(look: SbLook, selected: bool) -> ui.Style {
 
 priv fn sb_row_box(mut v: ui.View<BtMsg>, look: SbLook, selected: bool) -> ui.Box {
     ui.Box {
-        w: .Fill, h: .Fixed { pt: SB_ROW_PT }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0),
+        w: .Fill, h: .Fixed { pt: SB_ROW_PT - SB_ROW_GAP_PT }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0),
         style: v.style(ui.Style {
             corners: .Squircle, radius: 8.0, clip_children: true,
             ..sb_row_fills(look, selected)
@@ -385,7 +405,8 @@ priv fn sb_draw_tab(m: BtWinModel, pal: ChPalette, look: SbLook, i: u64, width: 
     let badge = alerts > 0 && state != .Blocked
     let trailing: f32 = if hovered { if state == .Idle { 52.0 } else { 24.0 } } else if badge { 32.0 } else { 0.0 }
     let status = match state { .Working => ", working", .Idle => ", idle", .Blocked => ", needs you", .Asleep => ", asleep", .None => "" }
-    let detail = if state != .Blocked { place } else if place.is_empty() { "Needs you" } else { "Needs you · ${place}" }
+    // Only Claude Code reports questions, so its name would just push the folder out of a narrow row.
+    let detail = sb_join(if state == .Blocked { "Needs you" } else { sb_agent(m, i) }, place)
     v.row_ix(i, sb_row_box(mut v, look, is_active)) { mut v =>
         v.on_click(BtMsg.SelectTab(i))
         v.describe(ch_selection(is_active), "")
@@ -416,7 +437,7 @@ priv fn sb_draw_hit(m: BtWinModel, look: SbLook, i: u64, selected: bool, width: 
                     let (_, title) = sb_title_state(bt_tab_label(m, m.ws.tabs[ti], ti))
                     v.describe_label("${title}, open")
                     sb_draw_mark(mut v, look, sb_tab_state(m, ti))
-                    sb_draw_labels(mut v, look, title, "Open · ${sb_place(m, ti)}", true, width - 56.0)
+                    sb_draw_labels(mut v, look, title, sb_join("Open", sb_join(sb_agent(m, ti), sb_place(m, ti))), true, width - 56.0)
                 }
             }
             .Conv(ci) => {
@@ -550,7 +571,7 @@ priv fn bt_draw_sidebar(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.Vie
             }
             let waiting = sb_waiting(m)
             if waiting > 0 { sb_draw_waiting(m, look, waiting, mut v) }
-            v.col("rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(SB_PAD_PT, 0.0) }) { mut v =>
+            v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: SB_ROW_GAP_PT, pad: ui.Insets.xy(SB_PAD_PT, 0.0) }) { mut v =>
                 let fit = sb_fit(m)
                 match search {
                     .None => {

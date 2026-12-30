@@ -90,6 +90,7 @@ blood build --dev bterm.main -o /tmp/bterm
   config settings.
 - **Sidebar & conversations:** tabs are listed in a sidebar (`vertical_tabs = true`,
   `sidebar_width = 240`, drag its edge to resize); `Cmd+B` switches back to the top tab bar.
+  Each row shows the agent (Claude, omp or pi), the folder and the branch.
   Settings > Appearance > Tab bar picks the top bar, a solid sidebar, or a glass one
   (`sidebar_glass = true`, macOS).
   Badges count notifications (bell, OSC 9/777/99, or an agent going from working to idle) in tabs
@@ -104,6 +105,7 @@ blood build --dev bterm.main -o /tmp/bterm
   shows "Needs you", and `Cmd+J` (`Ctrl+Shift+J`) goes to the next one. Claude Code reports questions
   through a hook that Xenoterm passes with `--settings` when it starts the session; your own settings
   are not changed. Sessions you start by hand, omp and pi only report working and idle.
+  They are recognised when the agent is the program the shell itself started, not one behind a wrapper script.
 - **Text editing keys (macOS):** as in iTerm2's "natural text editing", at the shell prompt and in line editors:
 
   | Keys | Does | Sends |

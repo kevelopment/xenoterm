@@ -80,7 +80,7 @@ priv struct AgSavedTab {
 }
 
 @derive(Copy, Eq, Show)
-priv struct AgProc { pid: u64, ppid: u64, pgid: u64, tpgid: u64, shell: bool }
+priv struct AgProc { pid: u64, ppid: u64, pgid: u64, tpgid: u64, shell: bool, agent: Option<SsAgent> }
 
 /// Repository name and branch of a folder. Both are empty outside a repository.
 @derive(Eq, Show)
@@ -162,7 +162,7 @@ priv fn ag_parse_ps(text: str) -> Vec<AgProc> {
         let name = f[4].clone()
         let shell = name.ends_with("/sh") || name.ends_with("/bash") || name.ends_with("/zsh")
             || name == "sh" || name == "bash" || name == "zsh"
-        out.push(AgProc { pid: ss_parse_u64(f[0]), ppid: ss_parse_u64(f[1]), pgid: ss_parse_u64(f[2]), tpgid: ss_parse_u64(f[3]), shell })
+        out.push(AgProc { pid: ss_parse_u64(f[0]), ppid: ss_parse_u64(f[1]), pgid: ss_parse_u64(f[2]), tpgid: ss_parse_u64(f[3]), shell, agent: ss_parse_agent(ag_base(name)) })
     }
     out
 }
@@ -193,12 +193,17 @@ priv fn ag_has_shell_child(procs: [AgProc], pid: u64) -> bool {
     false
 }
 
+/// A text field Claude Code registered for its process, or an empty string.
+priv fn ag_claude_field(home: str, pid: u64, key: str) -> str needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read_regular_bounded("${home}/.claude/sessions/${pid}.json", 65536)?
+        std.json.Cursor.new(raw.view_of()).str_or(key, "")?
+    } catch { _ => "" }
+}
+
 /// Conversation id Claude Code registered for its process.
 priv fn ag_claude_id(home: str, pid: u64) -> Option<str> needs { std.sys.Fs } {
-    let id: str = try {
-        let raw = std.sys.Fs.read_regular_bounded("${home}/.claude/sessions/${pid}.json", 65536)?
-        std.json.Cursor.new(raw.view_of()).str_or("sessionId", "")?
-    } catch { _ => "" }
+    let id = ag_claude_field(home, pid, "sessionId")
     if ss_valid_id(id) { .Some(id) } else { .None }
 }
 
@@ -559,7 +564,12 @@ priv fn ag_report_blocked(mut app: BtApp, wi: u64, pi: u64, now_ns: u64) needs {
 priv fn ag_note_title(mut p: BtPaneEntry, was: SbState, state: SbState, now_ns: u64) {
     if state == .None {
         // The shell may have taken the title back because the agent ended.
-        if p.agent_pid > 0 { p.check_ns = now_ns.saturating_add(AG_ENDED_NS) }
+        if p.agent_pid > 0 {
+            p.check_ns = now_ns.saturating_add(AG_ENDED_NS)
+        } else if (p.agent is .None) && p.check_ns == 0 {
+            // Or an agent that leaves its mark out of the title started by hand.
+            p.check_ns = now_ns.saturating_add(AG_REGISTER_NS)
+        }
         return
     }
     if p.rest is .Asleep { since_ns, .. } {
@@ -607,9 +617,17 @@ priv fn ag_identify(mut p: BtPaneEntry, home: str, procs: [AgProc]) needs { std.
     if p.agent_pid == 0 {
         let .Some(pid) = ag_foreground(procs, p.shell_pid) else { return }
         if p.agent is .None | .Some(.Claude) {
-            let .Some(id) = ag_claude_id(home, pid) else { return }
-            p.agent = .Some(.Claude)
-            p.conv_id = id
+            if ag_claude_id(home, pid) is .Some(id) {
+                p.agent = .Some(.Claude)
+                p.conv_id = id
+            } else {
+                // omp and pi register no conversation, so one started by hand is known by name only.
+                let named: Option<SsAgent> = .None
+                for proc in procs { if proc.pid == pid { named = proc.agent } }
+                if named is .None | .Some(.Claude) { return }
+                p.agent = named
+                p.conv_id = ""
+            }
         }
         p.agent_pid = pid
     } else if p.agent == .Some(.Claude) {
@@ -740,6 +758,8 @@ priv fn ag_stop(mut p: BtPaneEntry, home: str, procs: [AgProc], label: str, acti
     ag_identify(mut p, home, procs)
     let .Some(agent) = p.agent else { return "No resumable agent in this tab" }
     if p.agent_pid == 0 || p.conv_id.is_empty() { return "No resumable agent in this tab" }
+    // Without a mark in the title only this tells that it works.
+    if agent is .Claude && ag_claude_field(home, p.agent_pid, "status") == "busy" { return "The agent is still working" }
     // The id may be old, so the process must still be the foreground job of this shell.
     if ag_foreground(procs, p.shell_pid) != .Some(p.agent_pid) { return "No resumable agent in this tab" }
     if !ag_is_saved(home, agent, p.conv_id) { return "Nothing to resume yet" }

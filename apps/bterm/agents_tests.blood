@@ -175,6 +175,37 @@ test "a sleeping tab keeps its title, ignores shutdown titles and forgets an age
     assert m.panes[0].agent is .None && m.panes[0].conv_id == "" && sb_tab_state(m, 0) == .None
 }
 
+test "agents started by hand are found without a title mark and shells stay shells" {
+    let m = sbt_model(1)
+    m.panes[0].title = "Fix login"
+    m.panes[0].shell_pid = 5
+    ag_note_title(mut m.panes[0], .None, .None, 1000)
+    assert m.panes[0].check_ns == 1000 + AG_REGISTER_NS
+    ag_note_title(mut m.panes[0], .None, .None, 2000)
+    assert m.panes[0].check_ns == 1000 + AG_REGISTER_NS
+    provide { std.sys.MemFs } {
+        ag_identify(mut m.panes[0], "/h", ag_parse_ps("5 1 5 7 zsh\n7 5 7 7 vim\n").view_of())
+        assert m.panes[0].agent is .None && sb_tab_state(m, 0) == .None
+        ag_identify(mut m.panes[0], "/h", ag_parse_ps("5 1 5 7 zsh\n7 5 7 7 /opt/bin/omp\n").view_of())
+        assert m.panes[0].agent == .Some(.Omp) && m.panes[0].conv_id == "" && sb_tab_state(m, 0) == .Idle
+        ag_identify(mut m.panes[0], "/h", ag_parse_ps("5 1 5 5 zsh\n").view_of())
+        assert m.panes[0].agent is .None
+        let made = try {
+            std.sys.Fs.make_dir_all("/h/.claude/sessions")?
+            sbt_write("/h/.claude/sessions/7.json", "{\"sessionId\":\"id-1\",\"status\":\"busy\"}")?
+            true
+        } catch { _ => false }
+        let claude = ag_parse_ps("5 1 5 7 zsh\n7 5 7 7 claude\n")
+        ag_identify(mut m.panes[0], "/h", claude.view_of())
+        assert made && m.panes[0].agent == .Some(.Claude) && m.panes[0].conv_id == "id-1" && sb_tab_state(m, 0) == .Idle
+    }
+    // A tab opened for an agent waits for it instead.
+    m.panes[0].agent_pid = 0
+    m.panes[0].check_ns = 0
+    ag_note_title(mut m.panes[0], .None, .None, 3000)
+    assert m.panes[0].check_ns == 0
+}
+
 test "the launcher lists the current folder first and searches the rest" {
     let m = sbt_model(2)
     for i in 0u64..8u64 { m.convs.push(sbt_conv("c${i}", "Old ${i}", "/home/orbit", "")) }

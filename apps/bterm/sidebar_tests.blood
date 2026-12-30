@@ -214,6 +214,24 @@ test "the sidebar runs the full window height and the glass style leaves the ter
     assert bt_tab_style(m.cfg) == .Top && !sb_is_glass(m.cfg, .MacOs)
 }
 
+test "rows name the agent before the folder and keep a small gap inside their pitch" {
+    let m = sbt_model(30)
+    m.panes[0].agent = .Some(.Claude)
+    assert sb_agent(m, 0) == "Claude" && sb_agent(m, 1) == ""
+    m.panes[0].rest = .Asleep { left: true, since_ns: 0 }
+    assert sb_agent(m, 0) == "Claude"
+    assert sb_join("Claude", "repo · main") == "Claude · repo · main" && sb_join("", "repo") == "repo" && sb_join("Claude", "") == "Claude"
+    let rows = ui.key("bt_root").child("bt_sidebar").child("body").child("rows")
+    let last = sb_fit(m) - 1
+    let (scene, _) = open_scene(m, 2048, .Dark)
+    defer scene.close()
+    let .Some(a) = scene.rect_of(rows.index(0)) else { assert false; return }
+    let .Some(b) = scene.rect_of(rows.index(1)) else { assert false; return }
+    let .Some(z) = scene.rect_of(rows.index(last)) else { assert false; return }
+    assert b.y - a.y == SB_ROW_PT && b.y - a.bottom() == SB_ROW_GAP_PT
+    assert z.y == a.y + SB_ROW_PT * last.to_f32() && z.bottom() <= m.win_h
+}
+
 /// Rects of the search in the top strip and in its own row.
 priv fn sbt_search_rects(m: BtWinModel) -> (Option<ui.Rect>, Option<ui.Rect>) {
     let (scene, _) = open_scene(m, 1024, .Dark)
