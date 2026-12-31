@@ -82,8 +82,6 @@ priv struct BtConfig {
     /// Minutes an agent may sit idle in the background before it is put to sleep, 0 for never.
     priv sleep_after_minutes: u64 = 0,
     priv keep_awake: BtKeepAwake = .Never,
-    /// Closing the lid does not end it either (Mac laptops); only matters while `keep_awake` is on.
-    priv keep_awake_lid: bool = false,
     priv keys: Vec<BtKeybind> = [],
 }
 
@@ -376,9 +374,6 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
                 .None => warnings.push("invalid value for keep_awake: expected never, working, or sessions"),
             },
             _ => warnings.push("invalid value for keep_awake: expected string"),
-        },
-        "keep_awake_lid" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
-            cfg.keep_awake_lid = v
         },
         "quick_terminal_hotkey" => match val {
             .Str(v) => cfg.quick_terminal_hotkey = v.clone(),
@@ -997,7 +992,6 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         restore_tabs,
         sleep_after_minutes,
         keep_awake,
-        keep_awake_lid,
         keys,
     } = cfg
     let BtConfig {
@@ -1031,7 +1025,6 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         restore_tabs: d_restore_tabs,
         sleep_after_minutes: d_sleep_after_minutes,
         keep_awake: d_keep_awake,
-        keep_awake_lid: d_keep_awake_lid,
         keys: d_keys,
     } = defaults
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if include_defaults { 512u64 } else { 128u64 })
@@ -1129,9 +1122,6 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || keep_awake != d_keep_awake {
         cfg_push_kv_str(mut out, "keep_awake", cfg_keep_awake_str(keep_awake))
-    }
-    if include_defaults || keep_awake_lid != d_keep_awake_lid {
-        cfg_push_kv_bool(mut out, "keep_awake_lid", keep_awake_lid)
     }
     if include_defaults {
         if keys.len() > 0u64 {

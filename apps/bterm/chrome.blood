@@ -213,7 +213,6 @@ priv enum BtMsg {
     ToggleRestoreTabs,
     StepSleepAfter(i32),
     SetKeepAwake(BtKeepAwake),
-    ToggleKeepAwakeLid,
     SleepTab(u64),
     NextWaiting,
     ToggleBellVisual,
@@ -335,8 +334,7 @@ priv struct BtWinModel {
     /// Recorder of the global hotkey, and what the key of that hotkey types on the current layout.
     priv hk: HkRecorder = HkRecorder {},
     priv hk_label: u32 = 0,
-    /// Whether this Mac has a lid, and whether Xenoterm keeps it awake right now.
-    priv has_lid: bool = false,
+    /// Whether Xenoterm keeps the computer awake right now.
     priv kept_awake: bool = false,
 }
 

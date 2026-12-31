@@ -126,7 +126,6 @@ test "cfg_clone deep-copies all fields independently" {
         cursor_blink: false,
         quick_terminal_hotkey: "ctrl+grave",
         keep_awake: .Sessions,
-        keep_awake_lid: true,
         keys: [BtKeybind { chord: "f1", action: "toggle_fullscreen" }],
     }
     let cloned: BtConfig = cfg_clone(orig)

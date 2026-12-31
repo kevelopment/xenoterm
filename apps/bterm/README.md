@@ -151,9 +151,8 @@ blood build --dev bterm.main -o /tmp/bterm
 - **Keep awake (macOS):** Settings > Behavior > Sleep, or `keep_awake = "working"` (while an agent works) or `"sessions"`
   (while an agent session is open) in `config.toml`; the default is `"never"`. An agent that waits for your answer does
   not count as working, a sleeping one never counts, and it ends one minute after the last activity. The display may still
-  turn off. With `keep_awake_lid = true` a laptop stays awake with the lid closed too, on battery as well, so mind heat in a
-  bag. No administrator rights are needed and no system setting changes: a small helper process turns lid sleep back on when
-  it is no longer needed, also after a crash. The Sleep menu item, an empty battery and overheating still put the Mac to sleep.
+  turn off. Closing the lid still puts a laptop to sleep, unless an external display is connected and the Mac has mains
+  power. The Sleep menu item and an empty battery still work too.
 - **Quick Terminal hotkey:** record it on macOS in Settings > Behavior > Global shortcut: click the shortcut and press
   the new one (Esc cancels, Backspace turns it off). It needs `⌃`, `⌥` or `⌘`, except for F1 to F20. A shortcut that
   Xenoterm or macOS already uses is refused and the old one stays. macOS does not tell whether another app uses

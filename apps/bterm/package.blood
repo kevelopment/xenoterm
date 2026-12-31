@@ -47,15 +47,13 @@ Package {
             "blood_mac_show_menu",
             "xeno_menu_tick",
             "xeno_keep_awake",
-            "xeno_has_lid",
-            "xeno_lid_guard",
             "xeno_read_burst",
             "xeno_drop_malloc_setting",
         ]
         macos: Link {
             c_sources: ["mac/awake_mac.c", "mac/pty_mac.c"]
             c_flags: ["-std=c23"]
-            frameworks: ["ApplicationServices", "IOKit"]
+            frameworks: ["CoreFoundation", "IOKit"]
         }
         windows: Link {
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]

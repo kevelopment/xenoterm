@@ -40,10 +40,10 @@ test "only an agent at work counts as working and every awake agent as a session
 test "a pause between turns does not let the computer sleep and turning the setting off does at once" {
     let cfg = cfg_default()
     cfg.keep_awake = .Working
-    let s = aw_next(AwState { has_lid: .Some(true) }, cfg, false, 100 * AWT_S)
+    let s = aw_next(AwState {}, cfg, false, 100 * AWT_S)
     assert !s.on
     s = aw_next(s, cfg, true, 101 * AWT_S)
-    assert s.on && !s.lid
+    assert s.on
     s = aw_next(s, cfg, false, 160 * AWT_S)
     assert s.on
     s = aw_next(s, cfg, false, 161 * AWT_S)
@@ -58,48 +58,26 @@ test "a pause between turns does not let the computer sleep and turning the sett
     assert !aw_next(s, cfg, false, 202 * AWT_S).on
 }
 
-test "the lid is only ignored on a laptop and while an agent is active" {
-    let cfg = cfg_default()
-    cfg.keep_awake = .Sessions
-    cfg.keep_awake_lid = true
-    let s = aw_next(AwState { has_lid: .Some(true) }, cfg, true, AWT_S)
-    assert s.on && s.lid
-    s = aw_next(s, cfg, false, 100 * AWT_S)
-    assert !s.on && !s.lid
-    let desktop = aw_next(AwState { has_lid: .Some(false) }, cfg, true, AWT_S)
-    assert desktop.on && !desktop.lid
-    cfg.keep_awake = .Never
-    assert !aw_next(AwState { has_lid: .Some(true) }, cfg, false, AWT_S).lid
-}
-
-test "keep_awake and keep_awake_lid parse and serialise" {
-    assert cfg_default().keep_awake == .Never && !cfg_default().keep_awake_lid
+test "keep_awake parses and serialises" {
+    assert cfg_default().keep_awake == .Never
     for (raw, mode) in [("never", BtKeepAwake.Never), ("working", BtKeepAwake.Working), ("Sessions", BtKeepAwake.Sessions)] {
-        let .Ok(load) = cfg_parse_toml("keep_awake = \"${raw}\"\nkeep_awake_lid = true\n") else { assert false; return }
+        let .Ok(load) = cfg_parse_toml("keep_awake = \"${raw}\"\n") else { assert false; return }
         assert load.warnings.len() == 0
-        assert load.config.keep_awake == mode && load.config.keep_awake_lid
+        assert load.config.keep_awake == mode
         let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
         assert again.config == load.config
     }
-    let .Ok(bad) = cfg_parse_toml("keep_awake = \"always\"\nkeep_awake_lid = 1\n") else { assert false; return }
-    assert bad.warnings.len() == 2
-    assert bad.config.keep_awake == .Never && !bad.config.keep_awake_lid
+    let .Ok(bad) = cfg_parse_toml("keep_awake = \"always\"\n") else { assert false; return }
+    assert bad.warnings.len() == 1
+    assert bad.config.keep_awake == .Never
 }
 
-test "Settings offers the lid only on a laptop with the setting on, and nothing outside macOS" {
-    for (platform, mode, has_lid, choice, lid) in [
-        (ui.terminal.HostPlatform.MacOs, BtKeepAwake.Never, true, true, false),
-        (.MacOs, .Working, true, true, true),
-        (.MacOs, .Sessions, false, true, false),
-        (.Other, .Working, true, false, false),
-    ] {
+test "Settings offers it on macOS only" {
+    for (platform, choice) in [(ui.terminal.HostPlatform.MacOs, true), (.Other, false)] {
         let m = cht_model()
         m.platform = platform
-        m.has_lid = has_lid
-        m.cfg.keep_awake = mode
         m.overlay = .Settings { tab: .Behavior }
         let (_, text) = cht_render_a11y(m)
         assert text.contains("Keep computer awake") == choice
-        assert text.contains("Also with the lid closed") == lid
     }
 }

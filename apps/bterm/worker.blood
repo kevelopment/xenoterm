@@ -1143,6 +1143,8 @@ priv enum BtMuxCmd {
     Remove { mux_id: u64 },
     Send { mux_id: u64, bytes: std.bytes.Bytes },
     Resize { mux_id: u64, size: vt.GridSize, pixels: Option<vt.PixelSize> },
+    /// The user is active, so password prompts are looked for right away and often.
+    Attend,
 }
 
 priv enum BtMuxEvent {
@@ -1216,7 +1218,7 @@ priv fn bt_mux_release_shared(
                     .Add { local, .. } => {
                         let _ = ui.terminal.LocalSession.kill_and_close(move local)
                     }
-                    .Remove { .. } | .Send { .. } | .Resize { .. } => {}
+                    .Remove { .. } | .Send { .. } | .Resize { .. } | .Attend => {}
                 }
             }
         }
@@ -1632,6 +1634,7 @@ priv fn bt_mux_worker_main(
                         }
                     }
                 }
+                .Attend => {}
             }
         }
         let hit_read_cap: bool = false
@@ -1842,7 +1845,7 @@ priv fn bt_mux_worker_main(
         } else if need_reap_poll {
             .Some(dm_EXIT_REAP_POLL_NS)
         } else if slots.len() > 0u64 {
-            // A password prompt comes with output or typing, so a quiet terminal is looked at less often.
+            // A password prompt matters once there is output or input (`Attend`), so a quiet terminal is looked at less often.
             .Some(if dm_elapsed_ns(active_ns, now_ns) < bt_MUX_CALM_AFTER_NS { dm_LINE_MODE_CHECK_INTERVAL_NS } else { bt_MUX_CALM_CHECK_NS })
         } else {
             .None

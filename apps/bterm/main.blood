@@ -85,11 +85,7 @@ priv extern service BtWinHostSys {
     @target(os: "macos")
     fn show_menu(host: u64, wire: [u8], x16: i64, y16: i64, on_tick: Option<std.ffi.CFn<ui.LiveEventCAbi>>, ctx: u64) -> u64 = "blood_mac_show_menu"
     @target(os: "macos")
-    fn keep_awake(on: u64, lid: u64) -> u64 = "xeno_keep_awake"
-    @target(os: "macos")
-    fn has_lid() -> u64 = "xeno_has_lid"
-    @target(os: "macos")
-    fn lid_guard(pid: u64) -> u64 = "xeno_lid_guard"
+    fn keep_awake(on: u64) -> u64 = "xeno_keep_awake"
     @target(os: "macos")
     fn drop_malloc_setting() -> () = "xeno_drop_malloc_setting"
     @c_symbol("xeno_menu_tick")
@@ -2147,6 +2143,8 @@ priv struct BtApp {
     priv awake: AwState = AwState {},
     /// Last input or output in any window.
     priv active_ns: u64 = 0,
+    /// When the PTY worker was last told about input.
+    priv told_ns: u64 = 0,
     /// Whether this run saves its tabs, and what it saved last.
     priv keeps_tabs: bool = false,
     priv saved_tabs: str = "",
@@ -2638,7 +2636,7 @@ priv fn bt_mux_send_cmd(mux: view BtMux, move cmd: BtMuxCmd) needs { pty.PtySys,
         .None => {
             match move cmd {
                 .Add { local, .. } => { let _ = ui.terminal.LocalSession.kill_and_close(move local) }
-                .Remove { .. } | .Send { .. } | .Resize { .. } => {}
+                .Remove { .. } | .Send { .. } | .Resize { .. } | .Attend => {}
             }
         }
     }
@@ -5315,6 +5313,10 @@ priv fn bt_handle_msg(
         .ToggleRestoreTabs => {
             app.cfg.restore_tabs = !app.cfg.restore_tabs
             app.saved_tabs = ""
+            // The list holds folders and unsent drafts. Turned on again, it is written anew.
+            if app.keeps_tabs && !app.cfg.restore_tabs {
+                let _ = try { std.sys.Fs.remove(ag_tabs_path(app.cfg_store.path))?; true } catch { _ => false }
+            }
             bt_persist_field(mut app, win_id, "restore_tabs", if app.cfg.restore_tabs { "true" } else { "false" }, false, now_ns)
             bt_apply_config_all(mut app, mux, now_ns, false)
         }
@@ -5326,12 +5328,6 @@ priv fn bt_handle_msg(
         .SetKeepAwake(mode) => {
             app.cfg.keep_awake = mode
             bt_persist_field(mut app, win_id, "keep_awake", cfg_keep_awake_str(mode), true, now_ns)
-            bt_apply_config_all(mut app, mux, now_ns, false)
-        }
-        .ToggleKeepAwakeLid => {
-            if app.cfg.keep_awake == .Never { return }
-            app.cfg.keep_awake_lid = !app.cfg.keep_awake_lid
-            bt_persist_field(mut app, win_id, "keep_awake_lid", if app.cfg.keep_awake_lid { "true" } else { "false" }, false, now_ns)
             bt_apply_config_all(mut app, mux, now_ns, false)
         }
         .CloseTab(idx) => bt_request_close_tab(mut app, win_id, idx, mux, now_ns),
@@ -7411,7 +7407,14 @@ priv fn bt_run_app_inner(
         let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
         bt_poll_all_windows(mut app, wait_ms, mut polled)
         let ev_now_ns: u64 = std.sys.Clock.now()
-        if polled.len() > 0 { app.active_ns = ev_now_ns }
+        if polled.len() > 0 {
+            app.active_ns = ev_now_ns
+            // Before the input is handled: a password prompt must be known when something is pasted.
+            if dm_elapsed_ns(app.told_ns, ev_now_ns) >= bt_MUX_CALM_AFTER_NS / 2 && bt_mux_is_active(mux) {
+                app.told_ns = ev_now_ns
+                bt_mux_send_cmd(mux, BtMuxCmd.Attend)
+            }
+        }
         for pair in move polled {
             let (wid, evs) = move pair
             let win_had_input: bool = false
@@ -7683,7 +7686,6 @@ pub fn main() -> u8 {
                     std.sys.Process.ignore_sigpipe()
                     let words: Vec<str> = std.os.args()
                     if words.len() == 1 && words[0] == "--index-sessions" { return ss_index_main() }
-                    if words.len() == 2 && words[0] == "--lid-guard" { return aw_guard_main(words[1]) }
                     let parsed: DmArgs = dm_parse_args(words)
                     if (parsed.error is .None) && (parsed.show_help || parsed.show_version || (parsed.screenshot is .Some(_))) {
                         bt_win_attach_parent_console(.All)
