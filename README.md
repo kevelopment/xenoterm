@@ -9,6 +9,27 @@ needs you, and let idle agents sleep until you return. The command is `xeno`.
 
 Xenoterm is a fork of bterm, the terminal in [Blood](https://github.com/anomalyco/blood). It is experimental.
 
+## Why another terminal?
+
+I wanted one terminal that looks modern, stays light and knows about coding agents:
+
+- **Light:** in the class of Ghostty, and far below iTerm.
+- **Vertical tabs built in:** a sidebar that shows each tab's agent, folder and branch.
+- **Made for agents:** search past sessions, see who needs you, and let idle agents sleep.
+- **Modern looks:** a glass sidebar, 42 themes, and separate themes for light and dark mode.
+
+| | Xenoterm | Ghostty | iTerm |
+|---|---|---|---|
+| Startup | **0.17 s** | 0.23 s | 0.50 s |
+| Memory, 10 tabs with full scrollback, idle | **77 MB** | 291 MB | 379 MB |
+| CPU while an agent is working | 6.6% | 6.8% | 27% |
+| Print 30 MB of colored text | 0.14 s | 0.14 s | 2.37 s |
+
+Ten idle Claude Code sessions used about 700 MB. With nine of them asleep, it was 62 MB.
+
+Measured on one Mac (M5 Pro). While printing, Ghostty's peak memory is slightly lower.
+[All numbers and the method](docs/benchmarks.md).
+
 ## Install
 
 ### Download
