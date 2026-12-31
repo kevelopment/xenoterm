@@ -9,14 +9,41 @@ needs you, and let idle agents sleep until you return. The command is `xeno`.
 
 Xenoterm is a fork of bterm, the terminal in [Blood](https://github.com/anomalyco/blood). It is experimental.
 
-## Download
+## Install
 
-[Xenoterm 0.1.0 for macOS](https://github.com/kevelopment/xenoterm/releases/download/v0.1.0/Xenoterm-0.1.0.dmg), an early
-version for Apple silicon and Intel, macOS 15 or later. Open the disk image and drag Xenoterm to Applications.
+### Download
 
-It is not signed with an Apple developer certificate, so macOS blocks the first start. Try to open it once, then choose
-**Open Anyway** under System Settings > Privacy & Security. All versions are on the
-[releases page](https://github.com/kevelopment/xenoterm/releases).
+An early version for macOS 15 or later, on Apple silicon and Intel.
+
+1. Download [Xenoterm-0.1.0.dmg](https://github.com/kevelopment/xenoterm/releases/download/v0.1.0/Xenoterm-0.1.0.dmg) and
+   [its checksum](https://github.com/kevelopment/xenoterm/releases/download/v0.1.0/Xenoterm-0.1.0.dmg.sha256) into the same
+   folder.
+2. Check that the file is intact. This must print `Xenoterm-0.1.0.dmg: OK`:
+
+   ```sh
+   cd ~/Downloads && shasum -a 256 -c Xenoterm-0.1.0.dmg.sha256
+   ```
+
+3. Open the disk image and drag Xenoterm to Applications.
+4. Open Xenoterm. macOS blocks it the first time, because it is not signed with an Apple developer certificate.
+5. Choose **Open Anyway** under System Settings > Privacy & Security.
+
+The checksum shows that the download is complete and unchanged, not who made it. If you would rather not trust a finished
+app, build it yourself. All versions are on the [releases page](https://github.com/kevelopment/xenoterm/releases).
+
+### Build from source
+
+You need a Mac with Apple silicon, macOS 15 or later, the Xcode command line tools (`xcode-select --install`) and
+[Blood](https://github.com/anomalyco/blood) v0.0.28, which its own page shows how to install.
+
+```sh
+git clone https://github.com/kevelopment/xenoterm.git
+cd xenoterm
+bash apps/bterm/scripts/package-mac.sh --install --blood ~/.blood/bin/blood
+```
+
+This puts Xenoterm in your Applications folder and replaces one that is already there. An app you built yourself opens
+without the macOS warning. To update, run `git pull` and the last command again.
 
 ## Demo
 
@@ -59,9 +86,7 @@ desktop notifications. Xenoterm adds what you need to run several coding agents 
 The agent features support Claude Code, omp and pi. "Needs you" works for Claude Code sessions started from the
 launcher. Linux and Windows are untested.
 
-## Build
-
-You need macOS with the Xcode tools and [Blood](https://github.com/anomalyco/blood) v0.0.28.
+## Development
 
 ```sh
 bash apps/bterm/scripts/package-mac.sh --dev --out target/xenoterm-dev   # builds Xenoterm Dev.app there
@@ -69,7 +94,7 @@ blood test apps/bterm/   # runs the tests
 ```
 
 Without `--dev` you get the release app. `--universal --dmg` builds it for Apple silicon and Intel and packs it as a
-disk image. If `blood` is not in your `PATH`, add `--blood ~/.blood/bin/blood`.
+disk image with a checksum. If `blood` is not in your `PATH`, add `--blood ~/.blood/bin/blood`.
 Features, keys and settings are in [apps/bterm](apps/bterm/README.md).
 
 ## Layout
