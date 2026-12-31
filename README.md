@@ -42,13 +42,13 @@ lot about Blood, and that it gets no further says a lot about how good Ghostty i
 
 An early version for macOS 15 or later, on Apple silicon and Intel.
 
-1. Download [Xenoterm-0.1.2.dmg](https://github.com/kevelopment/xenoterm/releases/download/v0.1.2/Xenoterm-0.1.2.dmg) and
-   [its checksum](https://github.com/kevelopment/xenoterm/releases/download/v0.1.2/Xenoterm-0.1.2.dmg.sha256) into the same
+1. Download [Xenoterm-0.1.3.dmg](https://github.com/kevelopment/xenoterm/releases/download/v0.1.3/Xenoterm-0.1.3.dmg) and
+   [its checksum](https://github.com/kevelopment/xenoterm/releases/download/v0.1.3/Xenoterm-0.1.3.dmg.sha256) into the same
    folder.
-2. Check that the file is intact. This must print `Xenoterm-0.1.2.dmg: OK`:
+2. Check that the file is intact. This must print `Xenoterm-0.1.3.dmg: OK`:
 
    ```sh
-   cd ~/Downloads && shasum -a 256 -c Xenoterm-0.1.2.dmg.sha256
+   cd ~/Downloads && shasum -a 256 -c Xenoterm-0.1.3.dmg.sha256
    ```
 
 3. Open the disk image and drag Xenoterm to Applications.
@@ -145,4 +145,5 @@ Report security problems [privately](SECURITY.md).
 
 ## License
 
-MIT, see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+MIT, see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The app carries both in
+`Contents/Resources`.

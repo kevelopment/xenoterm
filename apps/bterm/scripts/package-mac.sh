@@ -19,7 +19,7 @@
 #                          `~/.blood/toolchains/<tag>/blood` from `.github/release/seed.json`)
 #   --db <dir>             Blood store directory (default: `<out>/store`)
 #   --id <bundle-id>       Override CFBundleIdentifier (also reads BTERM_BUNDLE_ID)
-#   --version <ver>        Override CFBundleShortVersionString (default: 0.1.2; BTERM_VERSION)
+#   --version <ver>        Override CFBundleShortVersionString (default: 0.1.3; BTERM_VERSION)
 #   --build-number <n>     Override CFBundleVersion (default: 1; BTERM_BUILD_NUMBER)
 #   --sign-id <identity>   Override codesign identity (also reads BTERM_SIGN_ID)
 #   -h, --help             Print this usage message
@@ -80,7 +80,7 @@ OUT_DIR="$REPO_ROOT/target/bterm-mac"
 BLOOD_BIN="${BLOOD:-}"
 DB_DIR=""
 BUNDLE_ID_OVERRIDE="${BTERM_BUNDLE_ID:-}"
-APP_VERSION="${BTERM_VERSION:-0.1.2}"
+APP_VERSION="${BTERM_VERSION:-0.1.3}"
 BUILD_NUMBER="${BTERM_BUILD_NUMBER:-1}"
 SIGN_ID="${BTERM_SIGN_ID:-}"
 MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
@@ -387,6 +387,10 @@ TMP_APP="$TMP_ROOT/$BUNDLE_NAME"
 mkdir -p "$TMP_APP/Contents/MacOS" "$TMP_APP/Contents/Resources"
 cp -f "$BIN_STAGE" "$TMP_APP/Contents/MacOS/xeno"
 chmod 0755 "$TMP_APP/Contents/MacOS/xeno"
+# The licenses require their notices to come with every copy.
+for f in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+  install -m 0644 "$REPO_ROOT/$f" "$TMP_APP/Contents/Resources/$f"
+done
 
 ICON_BUNDLE="$APP_SRC_DIR/assets/AppIcon.icon"
 ICON_PNG="$ICON_BUNDLE/Assets/alien.png"
@@ -452,6 +456,7 @@ cat > "$PLIST" <<'PLIST'
   <key>LSEnvironment</key><dict><key>MallocLargeCache</key><string>0</string></dict>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSHumanReadableCopyright</key><string>Built on bterm, © 2026 Anomaly. Xenoterm changes © 2026 kevelopment. MIT License.</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict>
 </plist>

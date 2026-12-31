@@ -525,7 +525,7 @@ test "dm_parse_args handles version, dark/light override, config, dir, headless-
     assert dm_parse_args(["--dir"]).error is .Some(_)
     assert dm_parse_args(["--headless-mode"]).error is .Some(_)
     assert dm_parse_args(["--headless-mode", "nope"]).error is .Some(_)
-    assert VERSION_TRIPLE == "0.1.2" && VERSION == "xeno 0.1.2"
+    assert VERSION_TRIPLE == "0.1.3" && VERSION == "xeno 0.1.3"
 }
 
 priv fn bt_test_env_map(pairs: [(str, str)]) -> std.sys.EnvMap {
