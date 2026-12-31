@@ -59,6 +59,19 @@ What changed:
 - Reading output waits a few microseconds for more before going to sleep.
 - The periodic checks run once a second instead of up to 20 times when nothing happens.
 
+## Sleeping agents: 31 December 2026
+
+Three runs of ten idle Claude Code 2.1 sessions each, measured just before and after nine of them were put to sleep. This
+is the memory of the agents alone, without the terminal.
+
+| | Run 1 | Run 2 | Run 3 | Median |
+|---|---|---|---|---|
+| 10 awake | 653 MB | 632 MB | 648 MB | **648 MB** |
+| 1 awake, 9 asleep | 72 MB | 62 MB | 69 MB | **69 MB** |
+
+The sessions were as small as they get: one short answer from Haiku and no MCP servers. Xenoterm ran without a visible
+window, and all three runs at the same time. The app itself used about 45 MB.
+
 ## Setup
 
 - MacBook with Apple M5 Pro, 64 GB, macOS 27.2, on AC power.

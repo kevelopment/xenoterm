@@ -27,7 +27,7 @@ I wanted one terminal that looks modern, stays light and knows about coding agen
 | CPU while an agent is working | 6.6% | 6.8% | 27% |
 | Print 30 MB of colored text | 0.14 s | 0.14 s | 2.37 s |
 
-Ten idle Claude Code sessions used about 700 MB. With nine of them asleep, it was 62 MB.
+Ten idle Claude Code sessions used about 650 MB. With nine of them asleep, it was about 70 MB.
 
 Measured on one Mac (M5 Pro). [All numbers and the method](docs/benchmarks.md).
 
