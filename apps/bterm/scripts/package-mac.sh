@@ -19,7 +19,7 @@
 #                          `~/.blood/toolchains/<tag>/blood` from `.github/release/seed.json`)
 #   --db <dir>             Blood store directory (default: `<out>/store`)
 #   --id <bundle-id>       Override CFBundleIdentifier (also reads BTERM_BUNDLE_ID)
-#   --version <ver>        Override CFBundleShortVersionString (default: 0.1.0; BTERM_VERSION)
+#   --version <ver>        Override CFBundleShortVersionString (default: 0.1.1; BTERM_VERSION)
 #   --build-number <n>     Override CFBundleVersion (default: 1; BTERM_BUILD_NUMBER)
 #   --sign-id <identity>   Override codesign identity (also reads BTERM_SIGN_ID)
 #   -h, --help             Print this usage message
@@ -80,7 +80,7 @@ OUT_DIR="$REPO_ROOT/target/bterm-mac"
 BLOOD_BIN="${BLOOD:-}"
 DB_DIR=""
 BUNDLE_ID_OVERRIDE="${BTERM_BUNDLE_ID:-}"
-APP_VERSION="${BTERM_VERSION:-0.1.0}"
+APP_VERSION="${BTERM_VERSION:-0.1.1}"
 BUILD_NUMBER="${BTERM_BUILD_NUMBER:-1}"
 SIGN_ID="${BTERM_SIGN_ID:-}"
 MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"

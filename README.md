@@ -15,13 +15,13 @@ Xenoterm is a fork of bterm, the terminal in [Blood](https://github.com/anomalyc
 
 An early version for macOS 15 or later, on Apple silicon and Intel.
 
-1. Download [Xenoterm-0.1.0.dmg](https://github.com/kevelopment/xenoterm/releases/download/v0.1.0/Xenoterm-0.1.0.dmg) and
-   [its checksum](https://github.com/kevelopment/xenoterm/releases/download/v0.1.0/Xenoterm-0.1.0.dmg.sha256) into the same
+1. Download [Xenoterm-0.1.1.dmg](https://github.com/kevelopment/xenoterm/releases/download/v0.1.1/Xenoterm-0.1.1.dmg) and
+   [its checksum](https://github.com/kevelopment/xenoterm/releases/download/v0.1.1/Xenoterm-0.1.1.dmg.sha256) into the same
    folder.
-2. Check that the file is intact. This must print `Xenoterm-0.1.0.dmg: OK`:
+2. Check that the file is intact. This must print `Xenoterm-0.1.1.dmg: OK`:
 
    ```sh
-   cd ~/Downloads && shasum -a 256 -c Xenoterm-0.1.0.dmg.sha256
+   cd ~/Downloads && shasum -a 256 -c Xenoterm-0.1.1.dmg.sha256
    ```
 
 3. Open the disk image and drag Xenoterm to Applications.
