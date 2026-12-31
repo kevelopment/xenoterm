@@ -7,28 +7,34 @@ needs you, and let idle agents sleep until you return. The command is `xeno`.
 
 ![Three layered Xenoterm windows: a coding session with the glass sidebar, the launcher, and the Appearance settings.](docs/screenshots/splash.webp)
 
-Xenoterm is a fork of bterm, the terminal in [Blood](https://github.com/anomalyco/blood). It is experimental.
+Xenoterm builds on bterm, the terminal that comes with the [Blood](https://github.com/anomalyco/blood) language. The
+terminal itself is their work; Xenoterm adds the parts for coding agents ([what exactly](#what-it-adds-to-bterm)). It is
+experimental.
 
 ## Why another terminal?
 
 I wanted one terminal that looks modern, stays light and knows about coding agents:
 
-- **Light:** in the class of Ghostty, and far below iTerm.
+- **Light:** in the class of [Ghostty](https://ghostty.org), which set the bar.
 - **Vertical tabs built in:** a sidebar that shows each tab's agent, folder and branch.
 - **Made for agents:** search past sessions, see who needs you, and let idle agents sleep.
 - **Modern looks:** a glass sidebar, 42 themes, and separate themes for light and dark mode.
 
 | | Xenoterm | Ghostty | iTerm |
 |---|---|---|---|
-| Startup | **0.17 s** | 0.23 s | 0.50 s |
-| Memory, 10 tabs with full scrollback, idle | **77 MB** | 291 MB | 379 MB |
+| Startup | 0.17 s | 0.23 s | 0.50 s |
+| Memory, 10 tabs with full scrollback, idle | 77 MB | 291 MB | 379 MB |
 | CPU while an agent is working | 6.6% | 6.8% | 27% |
 | Print 30 MB of colored text | 0.14 s | 0.14 s | 2.37 s |
 
 Ten idle Claude Code sessions used about 700 MB. With nine of them asleep, it was 62 MB.
 
-Measured on one Mac (M5 Pro). While printing, Ghostty's peak memory is slightly lower.
-[All numbers and the method](docs/benchmarks.md).
+Measured on one Mac (M5 Pro). [All numbers and the method](docs/benchmarks.md).
+
+Ghostty inspired much of this project and was the yardstick for all the tuning. After all of it, printing speed
+and CPU use with a working agent are a tie, and Ghostty still needs a little less memory at its peak. Xenoterm uses less
+when idle because it gives window images and freed scrollback back to macOS. That a young language gets this close says a
+lot about Blood, and that it gets no further says a lot about how good Ghostty is.
 
 ## Install
 
@@ -36,13 +42,13 @@ Measured on one Mac (M5 Pro). While printing, Ghostty's peak memory is slightly 
 
 An early version for macOS 15 or later, on Apple silicon and Intel.
 
-1. Download [Xenoterm-0.1.1.dmg](https://github.com/kevelopment/xenoterm/releases/download/v0.1.1/Xenoterm-0.1.1.dmg) and
-   [its checksum](https://github.com/kevelopment/xenoterm/releases/download/v0.1.1/Xenoterm-0.1.1.dmg.sha256) into the same
+1. Download [Xenoterm-0.1.2.dmg](https://github.com/kevelopment/xenoterm/releases/download/v0.1.2/Xenoterm-0.1.2.dmg) and
+   [its checksum](https://github.com/kevelopment/xenoterm/releases/download/v0.1.2/Xenoterm-0.1.2.dmg.sha256) into the same
    folder.
-2. Check that the file is intact. This must print `Xenoterm-0.1.1.dmg: OK`:
+2. Check that the file is intact. This must print `Xenoterm-0.1.2.dmg: OK`:
 
    ```sh
-   cd ~/Downloads && shasum -a 256 -c Xenoterm-0.1.1.dmg.sha256
+   cd ~/Downloads && shasum -a 256 -c Xenoterm-0.1.2.dmg.sha256
    ```
 
 3. Open the disk image and drag Xenoterm to Applications.
@@ -123,8 +129,19 @@ Features, keys and settings are in [apps/bterm](apps/bterm/README.md).
 ## Layout
 
 - `apps/bterm`: the app. It keeps the upstream name so that upstream changes still apply.
-- `pkg`: the Blood packages it needs, with a few changes of our own in `pkg/ui`.
+- `pkg`: the Blood packages it needs, with a few changes of our own.
 - `tools/sync.sh <tag>`: brings in the changes of a newer Blood release. `tools/upstream` holds the current one.
+
+## Bugs and ideas
+
+Open an [issue](https://github.com/kevelopment/xenoterm/issues), and include your macOS version and Mac model for bugs.
+Report security problems [privately](SECURITY.md).
+
+## Thanks
+
+- [Blood](https://github.com/anomalyco/blood) and its terminal bterm, by Anomaly: the base of everything here.
+- [Ghostty](https://ghostty.org), by Mitchell Hashimoto and contributors: the inspiration, and proof of how fast and
+  light a native terminal can be.
 
 ## License
 
