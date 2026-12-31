@@ -208,6 +208,12 @@ priv fn sb_agent(m: BtWinModel, i: u64) -> str {
     match agent { .Some(a) => ss_agent_label(a), .None => "" }
 }
 
+/// What the program in a tab last said about itself with `xeno tab`.
+priv fn sb_status(m: BtWinModel, i: u64) -> str {
+    let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), m.ws.tabs[i].focused) else { return "" }
+    m.panes[pi].status.clone()
+}
+
 /// Joins the parts of a detail line that are not empty.
 priv fn sb_join(a: str, b: str) -> str {
     if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "${a} · ${b}" }
@@ -430,11 +436,14 @@ priv fn sb_draw_tab(m: BtWinModel, pal: ChPalette, look: SbLook, i: u64, width: 
     let trailing: f32 = if hovered { if state == .Idle { 52.0 } else { 24.0 } } else if badge { 32.0 } else { 0.0 }
     let status = match state { .Working => ", working", .Idle => ", idle", .Blocked => ", needs you", .Asleep => ", asleep", .None => "" }
     // Only Claude Code reports questions, so its name would just push the folder out of a narrow row.
-    let detail = sb_join(if state == .Blocked { "Needs you" } else { sb_agent(m, i) }, place)
+    let said = sb_status(m, i)
+    // What the program says takes the line for itself, as both would rarely fit.
+    let detail = sb_join(if state == .Blocked { "Needs you" } else if said.is_empty() { sb_agent(m, i) } else { "" }, if said.is_empty() { place } else { said })
     v.row_ix(i, sb_row_box(mut v, look, is_active)) { mut v =>
         v.on_click(BtMsg.SelectTab(i))
         v.describe(ch_selection(is_active), "")
-        v.describe_label(if alerts > 0 { "${title}${status}, ${alerts} new" } else { "${title}${status}" })
+        let spoken = if said.is_empty() { "${title}${status}" } else { "${title}${status}, ${said}" }
+        v.describe_label(if alerts > 0 { "${spoken}, ${alerts} new" } else { spoken })
         sb_draw_mark(mut v, look, state)
         if editing {
             // Taller than the title it replaces, so the padding keeps both lines where they were.

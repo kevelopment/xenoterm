@@ -457,6 +457,17 @@ priv fn bt_shell_integration_root() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
+/// `PATH` with the folder of this program at its end, so `xeno tab` works in every pane. Only on macOS,
+/// where the app bundle is not on it.
+priv fn bt_path_with_self() -> Option<str> needs { std.sys.Env, std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let exe: str = try { std.os.self_path()? } catch { _ => return .None }
+    let dir = ag_parent(exe)
+    let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+    if dir.is_empty() || dir.contains(":") || path.split(":").contains(dir) { return .None }
+    .Some("${path}:${dir}")
+}
+
 /// Stages shell integration scripts for Zsh/Bash/Fish when enabled and returns extra env pairs
 /// plus an optional replacement Bash rcfile path. Always sets `TERM_PROGRAM` and
 /// `TERM_PROGRAM_VERSION`.
@@ -465,11 +476,12 @@ priv fn bt_prepare_shell_env(
     command: str,
     enable_integration: bool,
     login_shell: bool,
-) -> (Vec<(str, str)>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> (Vec<(str, str)>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let env: Vec<(str, str)> = [
         ("TERM_PROGRAM", "Xenoterm"),
         ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
     ]
+    if bt_path_with_self() is .Some(path) { env.push(("PATH", path)) }
     if !enable_integration || command.len() > 0u64 || (std.os.target() is .Windows) {
         return (move env, .None)
     }

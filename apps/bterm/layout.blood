@@ -67,6 +67,10 @@ priv enum LyNode {
     Split { id: SplitId, dir: SplitDir, ratio: f32, first: u64, second: u64 },
 }
 
+/// Who named a tab. A name from further up the list is never replaced by one from below.
+@derive(Copy, Eq, Show)
+priv enum LyNamedBy { User, Agent, Auto }
+
 priv struct LyTab {
     priv id: TabId,
     priv root: u64,
@@ -74,6 +78,8 @@ priv struct LyTab {
     priv focused: PaneId,
     priv zoomed: Option<PaneId>,
     priv title: Option<str>,
+    /// Only means something while there is a `title`.
+    priv named_by: LyNamedBy = .User,
     priv unread: bool,
     /// Notifications since the tab was last looked at.
     priv alerts: u64 = 0,
@@ -561,7 +567,7 @@ priv fn ly_move_tab(mut ws: LyWorkspace, from: u64, to: u64) -> bool {
     true
 }
 
-priv fn ly_rename_tab(mut ws: LyWorkspace, idx: u64, title: Option<str>) -> bool {
+priv fn ly_rename_tab(mut ws: LyWorkspace, idx: u64, title: Option<str>, by: LyNamedBy = .User) -> bool {
     if idx >= ws.tabs.len() {
         return false
     }
@@ -569,6 +575,7 @@ priv fn ly_rename_tab(mut ws: LyWorkspace, idx: u64, title: Option<str>) -> bool
         .Some(text) => .Some(text.clone()),
         .None => .None,
     }
+    ws.tabs[idx].named_by = by
     true
 }
 

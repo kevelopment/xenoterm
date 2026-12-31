@@ -1,0 +1,172 @@
+/// Names from long commands and from `xeno tab`.
+namespace bterm
+
+test "a tab is named after its program, and arguments that could be secret are left out" {
+    let check = [
+        ("caffeinate", "caffeinate"), ("caffeinate\n-d\n-i", "caffeinate"), ("/usr/bin/vim\nnotes.md", "vim"),
+        ("npm run dev", "npm run dev"), ("npm run dev\n\n", "npm run dev"), ("node\n/opt/homebrew/bin/pnpm\nrun\ndev", "pnpm run dev"),
+        ("node\n/x/node_modules/.bin/vite\n--host", "vite"), ("node", "node"), ("make\ndeploy\nTOKEN=abc", "make deploy"),
+        ("python3\nserver.py\n--key\nabc", "server.py"), ("python3\n-c\nprint(1)", "python3"),
+        ("/opt/x/Python.app/Contents/MacOS/Python\n-m\nhttp.server", "python"),
+        ("docker\ncompose\nup\nweb", "docker compose up"), ("docker\nlogin\n-p\nhunter", "docker login"),
+        ("cargo\nrun\n--release", "cargo run"), ("npm\nrun\nghp_A1b2C3", "npm run"), ("kubectl\nlogs\npod-7f9c", "kubectl logs"),
+        ("curl\nhttps://user:pw@host", "curl"), ("mysql\n-psecret", "mysql"), ("/bin/bash\n./deploy.sh\nprod", "deploy.sh"),
+        ("postgres: writer process", "postgres"), ("/Applications/My App.app/Contents/MacOS/tool", "tool"),
+        // Nothing worth a name, or agents and remote shells, which bring their own titles.
+        ("-zsh", ""), ("/bin/zsh\n-i", ""), ("ssh\nhost", ""), ("sudo", ""), ("git\nlog", ""), ("less", ""), ("tmux", ""),
+        ("claude", ""), ("node\n/opt/homebrew/bin/codex", ""), ("", ""), ("\n", ""), ("a\u{202E}b", ""), ("x;rm", ""),
+    ]
+    for (args, want) in check { assert tn_name(args) == want }
+}
+
+test "a name from the user stays, an agent replaces an automatic one, and each takes back its own" {
+    provide { MultiPaneLayers } {
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        tn_set(mut app.wins[0], 1, "", .Agent)
+        assert app.wins[0].model.ws.tabs[1].title is .None
+        tn_set(mut app.wins[0], 1, "caffeinate", .Auto)
+        assert app.wins[0].model.ws.tabs[1].title == .Some("caffeinate") && app.wins[0].model.dirty
+        tn_set(mut app.wins[0], 1, "", .Agent)
+        assert app.wins[0].model.ws.tabs[1].title == .Some("caffeinate")
+        tn_set(mut app.wins[0], 1, "Fix login", .Agent)
+        tn_set(mut app.wins[0], 1, "Fix logout", .Agent)
+        assert app.wins[0].model.ws.tabs[1].title == .Some("Fix logout") && app.wins[0].model.ws.tabs[1].named_by == .Agent
+        // Nothing new, so nothing to draw.
+        app.wins[0].model.dirty = false
+        tn_set(mut app.wins[0], 1, "Fix logout", .Agent)
+        assert !app.wins[0].model.dirty
+        tn_set(mut app.wins[0], 1, "", .Agent)
+        assert app.wins[0].model.ws.tabs[1].title is .None
+        let _ = ly_rename_tab(mut app.wins[0].model.ws, 1, .Some("Mine"))
+        tn_set(mut app.wins[0], 1, "Theirs", .Agent)
+        tn_set(mut app.wins[0], 1, "", .Agent)
+        assert app.wins[0].model.ws.tabs[1].title == .Some("Mine") && app.wins[0].model.ws.tabs[1].named_by == .User
+    }
+}
+
+test "who named a tab survives a restart, and older lists count as named by the user" {
+    let m = sbt_model(3)
+    let _ = ly_rename_tab(mut m.ws, 0, .Some("caffeinate"), .Auto)
+    let _ = ly_rename_tab(mut m.ws, 1, .Some("Fix login"), .Agent)
+    let _ = ly_rename_tab(mut m.ws, 2, .Some("Mine"))
+    let out = std.bytes.Bytes.new()
+    ag_snapshot(m, mut out, true)
+    let text = out.into_str_lossy()
+    // Versions before this one read the last field as the name whatever the first one says.
+    for line in text.lines() { assert line.split("\t").len() == 8 }
+    let tabs = ag_parse_tabs(text)
+    let fresh = sbt_model(1)
+    ag_restore(mut fresh, tabs.view_of(), ag_front_tab(tabs.view_of()))
+    assert fresh.ws.active == m.ws.active && fresh.ws.tabs[0].title == .Some("caffeinate")
+    assert fresh.ws.tabs[0].named_by == .Auto && fresh.ws.tabs[1].named_by == .Agent && fresh.ws.tabs[2].named_by == .User
+    let old = ag_parse_tabs("1\t-\t\t/x\t\t\t0,-,p\tBuild\n")
+    assert old.len() == 1 && old[0].active && old[0].named_by == .User
+}
+
+test "a status shows under the name, asks for the user, and goes with the next turn, job or agent" {
+    provide { MultiPaneLayers } {
+        let .Some(app) = rnt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.wins[0].model.panes[0].agent = .Some(.Claude)
+        tn_apply(mut app.wins[0], 0, "status", "Running\ttests \u{001B}[31m3/8\u{202E}", 1000)
+        assert sb_status(app.wins[0].model, 0) == ch_sanitize_title("Running\ttests \u{001B}[31m3/8\u{202E}") && !sb_status(app.wins[0].model, 0).contains("\u{001B}")
+        assert sb_tab_state(app.wins[0].model, 0) == .Idle
+        tn_apply(mut app.wins[0], 0, "status", "!Need a decision", 1000)
+        assert sb_tab_state(app.wins[0].model, 0) == .Blocked && sb_status(app.wins[0].model, 0) == "Need a decision"
+        tn_apply(mut app.wins[0], 0, "status", "", 1000)
+        assert sb_tab_state(app.wins[0].model, 0) == .Idle && sb_status(app.wins[0].model, 0) == ""
+        tn_apply(mut app.wins[0], 0, "status", "One", 1000)
+        tn_job_changed(mut app.wins[0].model, 0)
+        assert sb_status(app.wins[0].model, 0) == "One"
+        ag_note_title(mut app.wins[0].model.panes[0], .Idle, .Working, 2000)
+        assert sb_status(app.wins[0].model, 0) == ""
+        tn_apply(mut app.wins[0], 0, "status", "Two", 1000)
+        ag_forget(mut app.wins[0].model.panes[0])
+        assert sb_status(app.wins[0].model, 0) == ""
+        tn_apply(mut app.wins[0], 0, "status", "Three", 1000)
+        tn_job_changed(mut app.wins[0].model, 0)
+        assert sb_status(app.wins[0].model, 0) == ""
+        // Far too long a text is cut, not refused.
+        let long = "é".repeat(500)
+        tn_apply(mut app.wins[0], 0, "name", long, 1000)
+        assert (app.wins[0].model.ws.tabs[0].title ?? "").len() <= TN_MAX_BYTES
+    }
+}
+
+test "messages reach the pane whose shell they name and are taken away" {
+    if !(std.os.target() is .MacOs) { return () }
+    provide { MultiPaneLayers } {
+        provide { std.sys.MemFs } {
+            let .Some(app) = rnt_app() else { assert false; return }
+            defer bt_consume_app(move app)
+            app.home = "/h"
+            let dir = tn_dir("/h")
+            // No folder yet, as long as nobody used the command.
+            tn_collect(mut app, 1000)
+            app.wins[0].model.panes[1].shell_pid = 4242
+            let me = provide { pty.PtySys } { pty.process_self() }
+            let made = try {
+                std.sys.Fs.make_dir_all(dir)?
+                sbt_write("${dir}/4242.name", "Fix login")?
+                sbt_write("${dir}/4242.status", "!Which one?")?
+                sbt_write("${dir}/${me}.name", "For another Xeno")?
+                sbt_write("${dir}/2147483646.name", "Its shell is gone")?
+                sbt_write("${dir}/0.name", "x")?
+                sbt_write("${dir}/notes.txt", "x")?
+                true
+            } catch { _ => false }
+            assert made
+            app.tab_mail_ns = -1
+            tn_collect(mut app, 1000)
+            assert app.wins[0].model.ws.tabs[1].title == .Some("Fix login") && app.wins[0].model.panes[1].blocked
+            assert app.wins[0].model.ws.tabs[0].title is .None && app.wins[0].model.ws.tabs[2].title is .None
+            let left: Vec<str> = []
+            for f in ss_list(dir) { left.push(f.name.clone()) }
+            assert left.len() == 3 && !left.contains("4242.name") && !left.contains("4242.status") && !left.contains("2147483646.name")
+        }
+    }
+}
+
+test "xeno tab takes the documented forms only" {
+    assert tn_parse(["name", "Fix", "login"]) == .Some([("name", "Fix login")])
+    assert tn_parse(["status", "3/8"]) == .Some([("status", "3/8")]) && tn_parse(["status", ""]) == .Some([("status", "")])
+    // Only `attention` can ask for the user.
+    assert tn_parse(["status", "!x"]) == .Some([("status", " !x")]) && tn_parse(["attention", "x"]) == .Some([("status", "!x")])
+    assert tn_parse(["clear"]) == .Some([("name", ""), ("status", "")])
+    let bad: Vec<Vec<str>> = [[], ["name"], ["status"], ["clear", "x"], ["close"], ["--help"]]
+    for words in bad { assert tn_parse(words.view_of()) is .None }
+}
+
+test "the first command that keeps running names the tab once" {
+    if !(std.os.target() is .MacOs) { return () }
+    provide { MultiPaneLayers } {
+        provide { pty.PtySys, std.os.Libc } {
+            let .Some(app) = rnt_app() else { assert false; return }
+            defer bt_consume_app(move app)
+            // This test program stands in for the job.
+            let job = pty.process_self()
+            let want = tn_name(pty.process_args(job, 4))
+            assert !want.is_empty()
+            app.wins[0].model.panes[0].title = "zsh"
+            let now: u64 = 1000
+            ag_watch(mut app.wins[0].model.panes[0], job, now)
+            tn_auto_name(mut app.wins[0], 0)
+            assert app.wins[0].model.ws.tabs[0].title is .None
+            app.wins[0].model.panes[0].check_ns = 0
+            ag_watch(mut app.wins[0].model.panes[0], job, now + AG_REGISTER_NS)
+            app.wins[0].model.panes[0].agent = .Some(.Claude)
+            tn_auto_name(mut app.wins[0], 0)
+            assert app.wins[0].model.ws.tabs[0].title is .None
+            app.wins[0].model.panes[0].agent = .None
+            tn_auto_name(mut app.wins[0], 0)
+            assert app.wins[0].model.ws.tabs[0].title == .Some(want) && app.wins[0].model.ws.tabs[0].named_by == .Auto
+            // Taken away while the command still runs, it does not come back by itself.
+            let _ = ly_rename_tab(mut app.wins[0].model.ws, 0, .None)
+            app.wins[0].model.panes[0].check_ns = 0
+            ag_watch(mut app.wins[0].model.panes[0], job, now + 5 * AG_REGISTER_NS)
+            tn_auto_name(mut app.wins[0], 0)
+            assert app.wins[0].model.ws.tabs[0].title is .None
+        }
+    }
+}

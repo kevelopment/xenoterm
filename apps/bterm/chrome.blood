@@ -211,6 +211,7 @@ priv enum BtMsg {
     ToggleConfirmQuit,
     ToggleConfirmRemember,
     ToggleRestoreTabs,
+    ToggleAutoNameTabs,
     StepSleepAfter(i32),
     SetKeepAwake(BtKeepAwake),
     SleepTab(u64),
@@ -265,6 +266,8 @@ priv struct BtPaneEntry {
     priv quiet_ns: u64 = 0,
     /// The agent asked something and waits for the answer.
     priv blocked: bool = false,
+    /// What `xeno tab status` last said, shown under the name of the tab.
+    priv status: str = "",
     priv rest: AgRest = .Awake,
     /// Title shown while the agent sleeps or starts again.
     priv kept_title: str = "",
@@ -568,7 +571,7 @@ priv fn bt_tab_label(m: BtWinModel, tab: LyTab, idx: u64) -> str {
     ch_truncate_utf8(if custom.is_empty() { bt_auto_label(m, tab, idx) } else { custom }, CH_TAB_LABEL_CHARS)
 }
 
-/// Name the user gave the tab, or an empty string.
+/// Name the tab was given, or an empty string.
 priv fn bt_custom_label(tab: LyTab) -> str {
     match tab.title { .Some(t) => ch_sanitize_title(t), .None => "" }
 }
@@ -3153,6 +3156,11 @@ priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, width: f32, mut v: u
             ch_inset_divider(mut v, "before_restore", pal)
             ch_settings_toggle(mut v, "restore_tabs", pal, "Reopen tabs after a restart",
                 m.cfg.restore_tabs, .ToggleRestoreTabs)
+            if m.platform is .MacOs {
+                ch_inset_divider(mut v, "before_auto_name", pal)
+                ch_settings_toggle(mut v, "auto_name_tabs", pal, "Name tabs after long commands",
+                    m.cfg.auto_name_tabs, .ToggleAutoNameTabs)
+            }
             ch_inset_divider(mut v, "before_sleep", pal)
             ch_settings_stepper(mut v, "sleep_after", pal, "Put idle agents to sleep",
                 if m.cfg.sleep_after_minutes == 0 { "Never" } else { "After ${m.cfg.sleep_after_minutes} min" },

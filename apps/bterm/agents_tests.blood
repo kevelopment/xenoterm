@@ -459,4 +459,6 @@ test "new ids are valid and the hook settings are plain JSON" {
     assert id.len() == 36 && ss_valid_id(id) && id.byte(14) == '4'
     let ok = try { let _ = std.json.Cursor.new(std.bytes.of_str(AG_CLAUDE_HOOKS).view_of()).kind()?; true } catch { _ => false }
     assert ok
+    // The hook reads the hint from where it is written.
+    assert AG_CLAUDE_HOOKS.contains("cat ~/Library/Caches/xenoterm/agent-hint.txt") && AG_HINT.len() < 600
 }

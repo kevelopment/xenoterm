@@ -1034,10 +1034,15 @@ int32_t blood_pty_process_info(int32_t pid, uint64_t *out, uint64_t out_len) {
 #endif
 }
 
-/* Copies what `ps -o comm=` prints: the first argument, which a program can change to its own title,
- * or the short name for processes of other users. Returns the bytes written. */
-uint64_t blood_pty_process_name(int32_t pid, uint8_t *out, uint64_t out_len) {
-    if (pid <= 0 || out == NULL || out_len == 0u) return 0u;
+int32_t blood_pty_self(void) {
+    return (int32_t)getpid();
+}
+
+/* Copies the first `max_args` arguments, with a newline between them. The first is what `ps -o comm=`
+ * prints and a program can change it to its own title. Processes of other users only give their short
+ * name. Returns the bytes written. */
+uint64_t blood_pty_process_args(int32_t pid, int32_t max_args, uint8_t *out, uint64_t out_len) {
+    if (pid <= 0 || max_args <= 0 || out == NULL || out_len == 0u) return 0u;
 #ifdef __APPLE__
     int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
     size_t len = 0u;
@@ -1051,9 +1056,15 @@ uint64_t blood_pty_process_name(int32_t pid, uint8_t *out, uint64_t out_len) {
             size_t i = sizeof(int);
             while (i < len && buf[i] != '\0') i++;
             while (i < len && buf[i] == '\0') i++;
+            int left = 0;
+            memcpy(&left, buf, sizeof(left));
+            /* The environment follows the last argument and must not be read. */
+            if (left > max_args) left = max_args;
             size_t n = 0u;
-            while (i + n < len && buf[i + n] != '\0' && n < out_len) n++;
-            memcpy(out, buf + (i < len ? i : 0u), n);
+            for (; left > 0 && i < len && n < out_len; i++) {
+                if (buf[i] != '\0') out[n++] = (uint8_t)buf[i];
+                else if (--left > 0) out[n++] = '\n';
+            }
             free(buf);
             if (n > 0u) return n;
         } else {

@@ -1,0 +1,229 @@
+/// Names tabs get without the user typing them (`namespace bterm`): from the first command that keeps
+/// running, and from `xeno tab`, with which a program labels the tab it runs in.
+///
+/// `xeno tab` leaves a small file named after the shell of its pane, and `ag_tick` picks it up. It does
+/// not write to the terminal, because that could land in the middle of a sequence an agent is drawing.
+namespace bterm
+
+priv const TN_USAGE: str = "usage: xeno tab name <text>        Name the tab this runs in, unless the user named it\n       xeno tab status <text>      Show a short text under the name\n       xeno tab attention <text>   Tell the user that you wait for them\n       xeno tab clear              Remove what these commands set\n"
+/// Longest text taken over, in bytes.
+priv const TN_MAX_BYTES: u64 = 160
+priv const TN_MAX_ANCESTORS: u64 = 64
+
+/// Programs whose name says nothing about the tab: shells, wrappers, pagers, and those that show
+/// another machine or a session with titles of its own. Agents in `AG_TOOLS` are left out as well.
+priv const TN_SKIP: [str; 20] = [
+    "sh", "bash", "zsh", "fish", "dash", "nu", "login", "sudo", "su", "env", "ssh", "mosh", "tmux", "screen",
+    "less", "more", "man", "git", "top", "xeno",
+]
+/// Programs that run a script, which is what the user knows it by.
+priv const TN_INTERPRETERS: [str; 8] = ["node", "ruby", "perl", "sh", "bash", "zsh", "fish", "dash"]
+/// Programs whose first arguments are plain commands.
+priv const TN_RUNNERS: [str; 20] = [
+    "npm", "pnpm", "yarn", "bun", "deno", "npx", "bunx", "cargo", "go", "make", "just", "docker", "kubectl",
+    "terraform", "uv", "poetry", "gradle", "mvn", "dotnet", "swift",
+]
+
+/// Name for a tab in which the program with these arguments runs, or an empty string for none.
+/// Arguments can hold passwords, so only short lower-case words right after a known command are used.
+priv fn tn_name(args: str) -> str {
+    let words: Vec<str> = []
+    for line in args.split("\n") {
+        // A program that set its own title, as npm does, has all of it in the first argument.
+        if words.is_empty() && !line.starts_with("/") {
+            for part in line.split(" ") { words.push(part.clone()) }
+        } else {
+            words.push(line.clone())
+        }
+    }
+    let name = tn_program(words[0])
+    let next: u64 = 1
+    if tn_has(TN_INTERPRETERS, name) || name.starts_with("python") {
+        if words.len() > 1 && !words[1].is_empty() && !words[1].starts_with("-") {
+            name = tn_program(words[1])
+            next = 2
+        }
+    }
+    if tn_has(TN_SKIP, name) { return "" }
+    for tool in AG_TOOLS { if tool.0 == name { return "" } }
+    if name.is_empty() || name.len() > 32 { return "" }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '_' || b == '-' || b == '+') { return "" }
+    }
+    if !tn_has(TN_RUNNERS, name) { return name }
+    let end = std.num.min(words.len(), next + 2)
+    for i in next..end {
+        if !tn_is_plain(words[i]) { break }
+        name = "${name} ${words[i]}"
+    }
+    name
+}
+
+priv fn tn_has(list: [str], name: str) -> bool {
+    for item in list { if item == name { return true } }
+    false
+}
+
+/// File name of a program, without what login shells and some titles add to it.
+priv fn tn_program(word: str) -> str {
+    let name = ag_base(word)
+    if name.starts_with("-") { name = name[1..name.len()].clone() }
+    if name.ends_with(":") { name = name[0..name.len() - 1].clone() }
+    // The Python that Homebrew and Apple ship runs from an app bundle.
+    if name == "Python" { "python" } else { name }
+}
+
+priv fn tn_is_plain(word: str) -> bool {
+    if word.is_empty() || word.len() > 16 || word.starts_with("-") { return false }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if !(b >= 'a' && b <= 'z' || b == '-' || b == ':' || b == '_') { return false }
+    }
+    true
+}
+
+/// Names the tab of a pane after its job. Called whenever `ag_tick` has looked at the job for an agent,
+/// which happens 1.5 and 4.5 seconds after it started and then less often. Only the second look counts,
+/// so a quick command names nothing, and one whose name the user removed does not get it back.
+priv fn tn_auto_name(mut win: BtWin, pi: u64) needs { ui.WindowHost, pty.PtySys } {
+    let job = win.model.panes[pi].seen_job
+    if job == 0 || win.model.panes[pi].look_wait_ns != 2 * AG_REGISTER_NS || win.model.is_quick { return }
+    let .Some(loc) = ly_find_pane(win.model.ws, win.model.panes[pi].id) else { return }
+    if win.model.ws.tabs[loc.tab_idx].title is .Some(_) { return }
+    // A tab with an agent shows what the conversation is about.
+    for pane in ly_tab_panes(win.model.ws.tabs[loc.tab_idx]) {
+        if bt_find_pane_idx(win.model.panes.view_of(), pane) is .Some(k) && win.model.panes[k].agent is .Some(_) { return }
+        if ag_find_dormant(win.model, pane) is .Some(k) && win.model.dormant[k].saved.agent is .Some(_) { return }
+    }
+    tn_set(mut win, loc.tab_idx, tn_name(pty.process_args(job, 4)), .Auto)
+}
+
+/// Names a tab unless the user did. An empty name only takes back one of the same kind.
+priv fn tn_set(mut win: BtWin, tab: u64, name: str, by: LyNamedBy) needs { ui.WindowHost } {
+    let old = bt_custom_label(win.model.ws.tabs[tab])
+    let was = win.model.ws.tabs[tab].named_by
+    if !old.is_empty() && was == .User { return }
+    if name.is_empty() && (old.is_empty() || was != by) || name == old && was == by { return }
+    let _ = ly_rename_tab(mut win.model.ws, tab, if name.is_empty() { .None } else { .Some(name.clone()) }, by)
+    win.model.dirty = true
+    bt_sync_native_title(mut win)
+}
+
+/// Another command runs in the pane now. What an agent said stays until the agent itself is gone.
+priv fn tn_job_changed(mut m: BtWinModel, pi: u64) {
+    if (m.panes[pi].agent is .Some(_)) || m.panes[pi].status.is_empty() { return }
+    m.panes[pi].status = ""
+    m.dirty = true
+}
+
+priv fn tn_dir(home: str) -> str { "${home}/Library/Caches/xenoterm/tabs" }
+
+/// Picks up what `xeno tab` left. Without news this only asks when the folder changed.
+priv fn tn_collect(mut app: BtApp, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.sys.Fs } {
+    if !(std.os.target() is .MacOs) || app.home.is_empty() { return }
+    let dir = tn_dir(app.home)
+    let changed_ns: i64 = try { std.sys.Fs.stat(dir)?.modified.ns } catch { _ => return }
+    if changed_ns == app.tab_mail_ns { return }
+    app.tab_mail_ns = changed_ns
+    for file in ss_list(dir) {
+        let parts = file.name.split(".")
+        if parts.len() != 2 || (parts[1] != "name" && parts[1] != "status") { continue }
+        let shell = ss_parse_u64(parts[0])
+        if shell == 0 { continue }
+        let path = "${dir}/${file.name}"
+        let at: Option<(u64, u64)> = .None
+        for wi in 0..app.wins.len() {
+            for pi in 0..app.wins[wi].model.panes.len() {
+                if app.wins[wi].model.panes[pi].shell_pid == shell && app.wins[wi].model.panes[pi].running { at = .Some((wi, pi)) }
+            }
+        }
+        // It may be meant for another running Xeno. Once the shell is gone nobody wants it.
+        if at is .None && pty.process_info(shell) is .Some(_) { continue }
+        let text: str = try { std.sys.Fs.read_regular_bounded(path, 1024)?.into_str_lossy() } catch { _ => "" }
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+        if at is .Some((wi, pi)) { tn_apply(mut app.wins[wi], pi, parts[1], text, now_ns) }
+    }
+}
+
+/// Applies one message. `text` of a status starts with `!` when it asks for the user.
+priv fn tn_apply(mut win: BtWin, pi: u64, kind: str, text: str, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host } {
+    if kind == "name" {
+        let .Some(loc) = ly_find_pane(win.model.ws, win.model.panes[pi].id) else { return }
+        tn_set(mut win, loc.tab_idx, tn_clean(text), .Agent)
+        return
+    }
+    let asks = text.starts_with("!")
+    let status = tn_clean(if asks { text[1..text.len()].clone() } else { text.clone() })
+    if status != win.model.panes[pi].status {
+        win.model.panes[pi].status = status.clone()
+        win.model.dirty = true
+    }
+    if asks {
+        if !win.model.panes[pi].blocked { ag_report_blocked(mut win, pi, now_ns) }
+    } else if status.is_empty() && win.model.panes[pi].blocked {
+        win.model.panes[pi].blocked = false
+        win.model.dirty = true
+    }
+}
+
+priv fn tn_clean(text: str) -> str {
+    let end = if text.len() > TN_MAX_BYTES { text.floor_char_boundary(TN_MAX_BYTES) } else { text.len() }
+    ch_sanitize_title(text[0..end].clone())
+}
+
+/// The shell of the pane this process runs in: the ancestor that Xeno itself started. It works without
+/// a terminal, which the commands of an agent do not have.
+priv fn tn_shell() -> Option<u64> needs { pty.PtySys } {
+    let pid = pty.process_self()
+    for _ in 0..TN_MAX_ANCESTORS {
+        let .Some(p) = pty.process_info(pid) else { return .None }
+        if p.parent <= 1 { return .None }
+        if ag_base(pty.process_name(p.parent)) == "xeno" { return .Some(pid) }
+        pid = p.parent
+    }
+    .None
+}
+
+/// The files a call writes, as kind and text, or `.None` when it is not understood.
+priv fn tn_parse(words: [str]) -> Option<Vec<(str, str)>> {
+    if words.len() == 0 { return .None }
+    let text = ""
+    for i in 1..words.len() { text = if i == 1 { words[i].clone() } else { "${text} ${words[i]}" } }
+    let verb = words[0]
+    if verb == "clear" { return if words.len() == 1 { .Some([("name", ""), ("status", "")]) } else { .None } }
+    if words.len() < 2 { return .None }
+    if verb == "name" { return .Some([("name", text)]) }
+    if verb == "status" { return .Some([("status", if text.starts_with("!") { " ${text}" } else { text })]) }
+    if verb == "attention" { return .Some([("status", "!${text}")]) }
+    .None
+}
+
+/// Runs `xeno tab`.
+priv fn tn_main(words: [str]) -> u8 needs { pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(files) = tn_parse(words) else {
+        dm_write_stderr(TN_USAGE)
+        return 2
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return 1 }
+    let .Some(shell) = tn_shell() else {
+        dm_write_stderr("xeno: this does not run in a tab of Xeno\n")
+        return 1
+    }
+    let dir = tn_dir(home)
+    for (kind, text) in files {
+        let end = if text.len() > TN_MAX_BYTES { text.floor_char_boundary(TN_MAX_BYTES) } else { text.len() }
+        let done = try {
+            std.sys.Fs.make_dir_all(dir)?
+            let f = std.sys.AtomicFile.create("${dir}/${shell}.${kind}", 0o600)?
+            let written = try { f.write_all(std.bytes.of_str(text[0..end]).view_of())?; true } catch { _ => false }
+            if written { std.sys.AtomicFile.commit(move f)? } else { std.sys.AtomicFile.abort(move f) }
+            written
+        } catch { _ => false }
+        if !done {
+            dm_write_stderr("xeno: the message could not be saved\n")
+            return 1
+        }
+    }
+    0
+}

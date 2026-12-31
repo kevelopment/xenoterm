@@ -98,6 +98,8 @@ desktop notifications. Xenoterm adds what you need to run several coding agents 
 - **Sidebar:** each tab shows its agent, folder and branch. Drag tabs to rearrange them,
   rename them, or move them to a new window.
 - **Agent status:** working, idle, asleep or "Needs you". `Cmd+J` goes to the next agent that waits for an answer.
+- **Tab names:** a command that keeps running names its tab, and agents can name theirs, show progress or call you
+  with `xeno tab` ([details](apps/bterm/README.md)).
 - **Sleep:** stops idle agents and resumes them when you open their tab, with the text you had not sent yet.
 - **Launcher:** starts agents, also in a new worktree, and resumes past conversations.
 - **Restore:** brings back tabs, splits and agents after a restart.

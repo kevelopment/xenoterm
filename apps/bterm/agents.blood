@@ -39,7 +39,10 @@ priv const AG_REPORT_BLOCKED: str = "blocked"
 
 /// Settings passed to the Claude Code sessions Xenoterm starts, next to the user's own. Claude Code
 /// prints the sequence itself, so a question reaches the terminal the moment it is asked.
-priv const AG_CLAUDE_HOOKS: str = "{\"hooks\":{\"PermissionRequest\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"printf '{\\\"terminalSequence\\\":\\\"\\\\\\\\u001b]777;notify;xeno;blocked\\\\\\\\u0007\\\"}'\"}]}]}}\n"
+priv const AG_CLAUDE_HOOKS: str = "{\"hooks\":{\"PermissionRequest\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"printf '{\\\"terminalSequence\\\":\\\"\\\\\\\\u001b]777;notify;xeno;blocked\\\\\\\\u0007\\\"}'\"}]}],\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"cat ~/Library/Caches/xenoterm/agent-hint.txt 2>/dev/null || true\"}]}]},\"permissions\":{\"allow\":[\"Bash(xeno tab:*)\"]}}\n"
+
+/// What agents that Xenoterm starts are told about `xeno tab`. It costs context, so it stays short.
+priv const AG_HINT: str = "This session runs in a tab of the Xeno terminal. These commands label the tab for the user; use them sparingly, when they help:\n`xeno tab name \"<2-5 words>\"` names it, `xeno tab status \"<short text>\"` shows progress of long work under the name,\n`xeno tab attention \"<short text>\"` tells the user you cannot go on without them, `xeno tab clear` removes all of it.\n"
 
 /// Whether an agent runs in a pane or waits to be resumed.
 @derive(Copy, Eq, Show)
@@ -75,6 +78,7 @@ priv enum AgCell {
 priv struct AgSavedTab {
     active: bool,
     name: str,
+    named_by: LyNamedBy = .User,
     cells: Vec<AgCell>,
     focused: u64,
     zoomed: Option<u64>,
@@ -134,17 +138,31 @@ priv fn ag_installed(home: str, path: str) -> Vec<u64> needs { std.sys.Fs } {
 /// Writes the hook settings if needed and returns the flag that loads them, or nothing on failure.
 priv fn ag_claude_flags() -> str needs { std.sys.Env, std.sys.Fs } {
     let .Some(dir) = ss_index_dir() else { return "" }
-    let path = "${dir}/claude-hooks.json"
+    let _ = ag_keep_file(dir, "agent-hint.txt", AG_HINT)
+    if !ag_keep_file(dir, "claude-hooks.json", AG_CLAUDE_HOOKS) { return "" }
+    " --settings ${ag_quote("${dir}/claude-hooks.json")}"
+}
+
+/// Flag that tells omp and pi about `xeno tab`, which only works on macOS. Both read the text from a file.
+priv fn ag_hint_flag() -> str needs { std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return "" }
+    let .Some(dir) = ss_index_dir() else { return "" }
+    if !ag_keep_file(dir, "agent-hint.txt", AG_HINT) { return "" }
+    " --append-system-prompt ${ag_quote("${dir}/agent-hint.txt")}"
+}
+
+priv fn ag_quote(path: str) -> str { "'${path.replace("'", "'\\''")}'" }
+
+/// Makes sure `name` in `dir` holds `text`.
+priv fn ag_keep_file(dir: str, name: str, text: str) -> bool needs { std.sys.Fs } {
+    let path = "${dir}/${name}"
     let current: str = try { std.sys.Fs.read_regular_bounded(path, 65536)?.into_str_lossy() } catch { _ => "" }
-    if current != AG_CLAUDE_HOOKS {
-        let written = try {
-            std.sys.Fs.make_dir_all(dir)?
-            std.sys.write_text(path, AG_CLAUDE_HOOKS)?
-            true
-        } catch { _ => false }
-        if !written { return "" }
-    }
-    " --settings '${path.replace("'", "'\\''")}'"
+    if current == text { return true }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path, text)?
+        true
+    } catch { _ => false }
 }
 
 /// Random id in the form omp and pi accept for a new session.
@@ -288,10 +306,10 @@ priv fn ag_signal(pid: u64, signal: str) -> bool needs { std.sys.Process } {
     } catch { _ => false }
 }
 
-/// The resume command, with the hooks for Claude Code.
+/// The resume command, with the hooks for Claude Code and the hint for the others.
 priv fn ag_resume_command(agent: SsAgent, id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let .Some(command) = ss_resume_command(agent, id) else { return .None }
-    .Some(if agent is .Claude { "${command}${ag_claude_flags()}" } else { command })
+    .Some("${command}${if agent is .Claude { ag_claude_flags() } else { ag_hint_flag() }}")
 }
 
 priv fn ag_existing_dir(path: str) -> str needs { std.sys.Fs } {
@@ -346,6 +364,8 @@ priv fn ag_render_tab(mut out: std.bytes.Bytes, t: AgSavedTab) {
     for i in 0..t.panes.len() {
         let p = t.panes[i]
         out.push_str(if t.active { "1" } else { "0" })
+        // Behind the number, where older versions still load the list.
+        if i == 0 && !t.name.is_empty() { out.push_str(match t.named_by { .User => "", .Agent => "g", .Auto => "a" }) }
         out.push_byte(9)
         out.push_str(match p.agent { .Some(a) => ss_agent_key(a), .None => "-" })
         for field in [p.conv_id.clone(), p.cwd.clone(), p.title.clone()] {
@@ -405,7 +425,7 @@ priv fn ag_parse_tabs(text: str) -> Vec<AgSavedTab> {
             found[last].panes.push(move pane)
             continue
         }
-        let tab = AgSavedTab { active: f[0] == "1", name: if f.len() == 8 { f[7].clone() } else { "" }, cells: [], focused: 0, zoomed: .None, panes: [] }
+        let tab = AgSavedTab { active: f[0].starts_with("1"), name: if f.len() == 8 { f[7].clone() } else { "" }, named_by: if f[0].ends_with("a") { .Auto } else if f[0].ends_with("g") { .Agent } else { .User }, cells: [], focused: 0, zoomed: .None, panes: [] }
         tab.panes.push(move pane)
         if f.len() == 8 {
             let i: u64 = 0
@@ -432,13 +452,13 @@ priv fn ag_parse_tabs(text: str) -> Vec<AgSavedTab> {
         if ag_fits(tab.cells.view_of(), n) {
             if out.len() >= LY_MAX_TABS { break }
             let zoomed: Option<u64> = if tab.zoomed is .Some(z) && z < n && n > 1 { .Some(z) } else { .None }
-            out.push(AgSavedTab { active: tab.active, name: tab.name.clone(), cells: tab.cells.clone(), focused, zoomed, panes: tab.panes.clone() })
+            out.push(AgSavedTab { active: tab.active, name: tab.name.clone(), named_by: tab.named_by, cells: tab.cells.clone(), focused, zoomed, panes: tab.panes.clone() })
             continue
         }
         // Without a usable layout every pane still comes back, as a tab of its own.
         for i in 0..n {
             if out.len() >= LY_MAX_TABS { break }
-            out.push(AgSavedTab { active: tab.active && i == focused, name: tab.name.clone(), cells: [AgCell.Pane], focused: 0, zoomed: .None, panes: [tab.panes[i].clone()] })
+            out.push(AgSavedTab { active: tab.active && i == focused, name: tab.name.clone(), named_by: tab.named_by, cells: [AgCell.Pane], focused: 0, zoomed: .None, panes: [tab.panes[i].clone()] })
         }
     }
     out
@@ -482,7 +502,7 @@ priv fn ag_save_pane(m: BtWinModel, pane: PaneId) -> AgSavedPane {
 priv fn ag_snapshot(m: BtWinModel, mut out: std.bytes.Bytes, mark_active: bool) {
     for i in 0..m.ws.tabs.len() {
         let name: str = match m.ws.tabs[i].title { .Some(t) => t.clone(), .None => "" }
-        let saved = AgSavedTab { active: mark_active && i == m.ws.active, name, cells: ag_cells(m.ws.tabs[i]), focused: 0, zoomed: .None, panes: [] }
+        let saved = AgSavedTab { active: mark_active && i == m.ws.active, name, named_by: m.ws.tabs[i].named_by, cells: ag_cells(m.ws.tabs[i]), focused: 0, zoomed: .None, panes: [] }
         let ids = ly_tab_panes(m.ws.tabs[i])
         for k in 0..ids.len() {
             if ids[k] == m.ws.tabs[i].focused { saved.focused = k }
@@ -605,7 +625,8 @@ priv fn ag_report_blocked(mut win: BtWin, pi: u64, now_ns: u64) needs { ui.deskt
     win.model.dirty = true
     bt_alert_pane(mut win.model, pane, now_ns)
     if win.model.is_focused { return }
-    let (_, title) = sb_title_state(win.model.panes[pi].title)
+    let said = win.model.panes[pi].status.clone()
+    let title = if said.is_empty() { sb_title_state(win.model.panes[pi].title).1 } else { said }
     let _ = try {
         ui.desktop.notify(ui.desktop.Notification { title: "An agent needs you", body: title, identifier: .Some("xeno-pane-${ly_pane_raw(pane)}") })?
         true
@@ -634,6 +655,8 @@ priv fn ag_note_title(mut p: BtPaneEntry, was: SbState, state: SbState, now_ns: 
     if state == .Working {
         if was != .Working {
             p.blocked = false
+            // It was about the turn before.
+            p.status = ""
             p.seen_draft = ""
         }
         p.quiet_ns = now_ns
@@ -655,6 +678,7 @@ priv fn ag_forget(mut p: BtPaneEntry) {
     p.agent_pid = 0
     p.own_agent = false
     p.blocked = false
+    p.status = ""
     p.kept_title = ""
     p.draft = ""
     p.seen_draft = ""
@@ -692,7 +716,7 @@ priv fn ag_watch(mut p: BtPaneEntry, job: u64, now_ns: u64) {
 /// What the window shows of the agent in `p`.
 priv fn ag_shown(p: BtPaneEntry) -> str {
     let agent: str = match p.agent { .Some(a) => ss_agent_key(a), .None => "" }
-    "${agent}\t${p.conv_id}\t${p.kept_title}\t${p.blocked}\t${sb_pane_state(p)}"
+    "${agent}\t${p.conv_id}\t${p.kept_title}\t${p.blocked}\t${p.status}\t${sb_pane_state(p)}"
 }
 
 /// The agent that runs as `pid`, with the conversation it registered.
@@ -833,7 +857,7 @@ priv fn ag_pick(mut app: BtApp, win_id: u64, row: u64, mux: view BtMux, now_ns: 
             if agent == .Some(.Claude) {
                 command = "claude${if worktree { " --worktree" } else { "" }}${ag_claude_flags()}"
             } else if agent is .Some(_) && ag_new_id() is .Some(fresh) {
-                command = "${name} --session-id ${fresh}"
+                command = "${name} --session-id ${fresh}${ag_hint_flag()}"
                 new_id = fresh
             }
             ag_open_tab(mut app, win_id, cwd, command, agent, new_id, mux, now_ns)
@@ -1013,6 +1037,7 @@ priv fn ag_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowH
     let limit_ns = app.cfg.sleep_after_minutes * 60000000000
     let procs: Option<Vec<AgProc>> = .None
     let win_ids: Vec<u64> = []
+    tn_collect(mut app, now_ns)
     for wi in 0..app.wins.len() {
         win_ids.push(app.wins[wi].model.win_id)
         ag_drop_closed(mut app.wins[wi].model)
@@ -1051,6 +1076,7 @@ priv fn ag_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowH
             if std.os.target() is .MacOs {
                 let job = ag_job(app.wins[wi].model.panes[pi].shell_pid)
                 in_job = job == app.wins[wi].model.panes[pi].agent_pid
+                if job != app.wins[wi].model.panes[pi].seen_job { tn_job_changed(mut app.wins[wi].model, pi) }
                 ag_watch(mut app.wins[wi].model.panes[pi], job, now_ns)
             }
             // A suspended agent can leave its input box on the screen, with the shell reading the keys.
@@ -1070,6 +1096,7 @@ priv fn ag_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowH
                 app.wins[wi].model.panes[pi].check_ns = 0
                 ag_identify(mut app.wins[wi].model.panes[pi], app.home, list)
                 if app.wins[wi].model.panes[pi].rest == .Awake { app.wins[wi].model.panes[pi].kept_title = "" }
+                if app.cfg.auto_name_tabs { tn_auto_name(mut app.wins[wi], pi) }
             }
             if doze {
                 if ly_find_pane(app.wins[wi].model.ws, app.wins[wi].model.panes[pi].id) is .Some(loc) {
@@ -1167,7 +1194,7 @@ priv fn ag_restore(mut m: BtWinModel, tabs: [AgSavedTab], front: u64) {
         }
         ag_build_tree(mut m.ws, at, tabs[i].cells.view_of(), ids.view_of())
         if tabs[i].zoomed is .Some(z) && z < ids.len() { m.ws.tabs[at].zoomed = .Some(ids[z]) }
-        if !tabs[i].name.is_empty() { m.ws.tabs[at].title = .Some(tabs[i].name.clone()) }
+        if !tabs[i].name.is_empty() { let _ = ly_rename_tab(mut m.ws, at, .Some(tabs[i].name.clone()), tabs[i].named_by) }
     }
     let _ = ly_move_tab(mut m.ws, 0, front)
     let _ = ly_select_tab(mut m.ws, front)

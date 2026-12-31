@@ -72,6 +72,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | `worker.blood` | `dm_` / `bt_` | Single-pane threaded PTY worker (`dm_local_worker`) and multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
 | `sidebar.blood` | `sb_` | Vertical tab list, conversation search, and notification badges |
 | `rename.blood` | `rn_` | Renaming a tab in place, in the sidebar or the top bar |
+| `tab_names.blood` | `tn_` | Automatic tab names and `xeno tab` |
 | `tab_drag.blood` | `td_` | Dragging a tab to another place in the sidebar or the top bar |
 | `context_menu.blood` | `cm_` | Right-click menus of tabs and terminals, and moving a tab to a new window |
 | `drafts.blood` | `dr_` | Reads unsent text from an agent's input box and types it back |
@@ -121,6 +122,26 @@ blood build --dev bterm.main -o /tmp/bterm
   through a hook that Xenoterm passes with `--settings` when it starts the session; your own settings
   are not changed. Sessions you start by hand, omp and pi only report working and idle.
   They are recognised when the agent is the program the shell itself started, not one behind a wrapper script.
+- **Automatic tab names (macOS):** the first command that runs for about five seconds names its tab, so
+  `caffeinate` or `npm run dev` stays readable after it ends and after a restart. A tab that has a name is never
+  renamed this way. Agents, shells, `ssh`, `tmux`, `git` and pagers name nothing. Of the arguments only short plain
+  words after commands such as `npm` or `docker` are used, because others can be secrets. "Reset Name" in the tab
+  menu, or an empty name, lets the next long command name the tab. Turn it off in Settings > Behavior or with
+  `auto_name_tabs = false`.
+- **`xeno tab` (macOS):** programs and agents can label the tab they run in, and only that one:
+
+  | Command | Does |
+  |---|---|
+  | `xeno tab name "Fix login"` | names the tab, unless you named it yourself |
+  | `xeno tab status "Tests 3/8"` | shows a text under the name until the next prompt, command or the end of the agent |
+  | `xeno tab attention "Which one?"` | shows "Needs you" with the text and notifies you |
+  | `xeno tab clear` | removes what these commands set |
+
+  The Claude Code, omp and pi sessions Xenoterm starts or resumes are told about it in a few lines, and Claude Code may
+  run `xeno tab` without asking. For sessions you start by hand, add this to your `CLAUDE.md` or `AGENTS.md`:
+  "In the Xeno terminal, `xeno tab name|status|attention <text>` labels this tab. Use it sparingly." The command
+  leaves a file in `~/Library/Caches/xenoterm/tabs` and never writes to the terminal, so it cannot disturb what
+  an agent draws. It does not work inside `tmux` or over `ssh`.
 - **Text editing keys (macOS):** as in iTerm2's "natural text editing", at the shell prompt and in line editors:
 
   | Keys | Does | Sends |

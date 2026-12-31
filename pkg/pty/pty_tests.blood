@@ -1269,6 +1269,10 @@ test "the foreground job of a shell and its name are found without ps" {
             }
         }
         assert job != 0
+        // Never more than asked for, and never the environment behind the last one.
+        assert process_args(job, 2) == "/bin/sleep\n20" && process_args(job, 50) == "/bin/sleep\n20" && process_args(job, 0) == ""
+        let .Some(me) = process_info(shell) else { assert false; return }
+        assert me.parent == process_self()
         let .Some(sh) = process_info(shell) else { assert false; return }
         let .Some(j) = process_info(job) else { assert false; return }
         assert j.parent == shell && j.group == job && j.foreground == job && j.started_s >= sh.started_s && sh.started_s > 1000000000

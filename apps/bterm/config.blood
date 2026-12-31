@@ -79,6 +79,8 @@ priv struct BtConfig {
     priv sidebar_width: f32 = 240.0,
     /// Reopens the tabs of the last run. Agents in them stay asleep until their tab is opened.
     priv restore_tabs: bool = true,
+    /// Names a tab after the first command that keeps running in it.
+    priv auto_name_tabs: bool = true,
     /// Minutes an agent may sit idle in the background before it is put to sleep, 0 for never.
     priv sleep_after_minutes: u64 = 0,
     priv keep_awake: BtKeepAwake = .Never,
@@ -364,6 +366,9 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "restore_tabs" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.restore_tabs = v
+        },
+        "auto_name_tabs" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.auto_name_tabs = v
         },
         "sleep_after_minutes" => if cfg_parse_toml_f32(val, key, 0.0, 10080.0, mut warnings) is .Some(v) {
             cfg.sleep_after_minutes = v.to_u64()
@@ -990,6 +995,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         sidebar_glass,
         sidebar_width,
         restore_tabs,
+        auto_name_tabs,
         sleep_after_minutes,
         keep_awake,
         keys,
@@ -1023,6 +1029,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         sidebar_glass: d_sidebar_glass,
         sidebar_width: d_sidebar_width,
         restore_tabs: d_restore_tabs,
+        auto_name_tabs: d_auto_name_tabs,
         sleep_after_minutes: d_sleep_after_minutes,
         keep_awake: d_keep_awake,
         keys: d_keys,
@@ -1116,6 +1123,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || restore_tabs != d_restore_tabs {
         cfg_push_kv_bool(mut out, "restore_tabs", restore_tabs)
+    }
+    if include_defaults || auto_name_tabs != d_auto_name_tabs {
+        cfg_push_kv_bool(mut out, "auto_name_tabs", auto_name_tabs)
     }
     if include_defaults || sleep_after_minutes != d_sleep_after_minutes {
         cfg_push_kv_u64(mut out, "sleep_after_minutes", sleep_after_minutes)

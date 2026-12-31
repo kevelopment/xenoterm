@@ -221,7 +221,8 @@ pub shareable extern service PtySys {
     @target(os: "linux", os: "macos")
     priv fn process_info(pid: i32, mut out: [u64]) -> i32 = "blood_pty_process_info";
     @target(os: "linux", os: "macos")
-    priv fn process_name(pid: i32, mut out: [u8]) -> u64 = "blood_pty_process_name";
+    priv fn process_args(pid: i32, max_args: i32, mut out: [u8]) -> u64 = "blood_pty_process_args";
+    priv fn process_self() -> i32 = "blood_pty_self";
     @target(os: "linux", os: "macos")
     priv fn process_children(pid: i32, mut out: [i32]) -> u64 = "blood_pty_process_children";
 
@@ -1116,11 +1117,20 @@ pub fn process_info(pid: u64) -> Option<ProcessInfo> needs { PtySys } {
 
 /// Name of a process as `ps -o comm=` prints it: its first argument, which programs such as Claude Code
 /// set to their own name. Empty when it is gone, and always on other systems than macOS.
-pub fn process_name(pid: u64) -> str needs { PtySys } {
+pub fn process_name(pid: u64) -> str needs { PtySys } { process_args(pid, 1) }
+
+/// The first `max_args` arguments of a process, one per line. A program that sets its own title has all
+/// of it on the first line. Empty when it is gone, and always on other systems than macOS.
+pub fn process_args(pid: u64, max_args: i32) -> str needs { PtySys } {
     if !(std.os.target() is .MacOs) || pid == 0 || pid > 0x7FFFFFFF { return "" }
     let raw: [u8; 1024] = [0; 1024]
-    let n = PtySys.process_name(pid.to_i32(), mut raw)
+    let n = PtySys.process_args(pid.to_i32(), max_args, mut raw)
     std.text.from_utf8_lossy(raw[0..n])
+}
+
+/// Id of this process, or 0 on other systems than macOS.
+pub fn process_self() -> u64 needs { PtySys } {
+    if std.os.target() is .MacOs { PtySys.process_self().to_u64() } else { 0 }
 }
 
 /// Direct children of a process, at most 1024. Always empty on other systems than macOS.
