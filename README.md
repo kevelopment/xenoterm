@@ -47,7 +47,7 @@ without the macOS warning. To update, run `git pull` and the last command again.
 
 ## Demo
 
-![Four scenes: an agent asks for an answer and its tab is opened, an idle agent goes to sleep and another resumes with its unsent text, the launcher starts Claude Code in a new worktree, and a search finds a closed session and reopens it.](docs/demo.webp)
+![Four scenes: an agent asks for an answer and its tab is opened, an idle agent goes to sleep and another resumes with its unsent text, the launcher starts Claude Code in a new worktree, and a search finds a closed session and reopens it.](docs/demo.gif)
 
 Rendered by the app itself, with made-up projects and conversations.
 
