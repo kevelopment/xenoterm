@@ -68,7 +68,7 @@ priv struct BtConfig {
     /// Quitting or closing a window asks; only matters while `confirm_close` is on.
     priv confirm_quit: bool = true,
     priv copy_on_select: bool = false,
-    priv clipboard_write: BtClipboardPolicy = .Allow,
+    priv clipboard_write: BtClipboardPolicy = .Ask,
     priv bell_visual: bool = true,
     priv bell_haptic: bool = true,
     priv cursor_blink: bool = true,

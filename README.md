@@ -61,7 +61,7 @@ app, build it yourself. All versions are on the [releases page](https://github.c
 ### Build from source
 
 You need a Mac with Apple silicon, macOS 15 or later, the Xcode command line tools (`xcode-select --install`) and
-[Blood](https://github.com/anomalyco/blood) v0.0.28, which its own page shows how to install.
+[Blood](https://github.com/anomalyco/blood) v0.0.30, which its own page shows how to install.
 
 ```sh
 git clone https://github.com/kevelopment/xenoterm.git
