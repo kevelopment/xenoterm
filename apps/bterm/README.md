@@ -161,6 +161,10 @@ blood build --dev bterm.main -o /tmp/bterm
   `confirm_close_tab = false` for tabs and panes, including the last one, which also closes its window;
   `confirm_quit = false` for `Cmd+Q`, Quit in the menu and closing a window directly. `confirm_close = false`
   turns every prompt off. All three are in Settings > Behavior.
+- **Clipboard & paste prompts:** a program that wants to copy text has to be in the active tab of the focused window, and
+  Xenoterm asks first. Pasting several lines asks as well. Both prompts have the same "Remember this choice" box, which
+  sets `clipboard_write = "allow"` or `confirm_paste = false`; both are in Settings > Terminal. Pastes with control
+  characters always ask.
 - **Sleep & restore:** `Cmd+Shift+S` (`Ctrl+Shift+S`) stops an idle Claude Code, omp or pi session and
   keeps its tab; opening the tab resumes it. Text typed but not sent is typed back then.
   An agent that works, waits

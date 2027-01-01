@@ -2607,6 +2607,7 @@ priv fn paste_card_fits(spec: PasteCardSpec, detail: str, pane_width: f32, pane_
 priv const PASTE_HEADER_H: f32 = 20.0
 priv const PASTE_ACTION_H: f32 = 32.0
 priv const PASTE_ACTION_GAP: f32 = 8.0
+priv const PASTE_REMEMBER_H: f32 = 20.0
 priv const PASTE_PREVIEW_LINE_H: f32 = 16.0
 priv const PASTE_MORE_H: f32 = 15.0
 
@@ -2677,6 +2678,8 @@ priv struct PasteCardLayout {
     priv preview_h: f32 = 0.0,
     priv card: ui.Rect = ui.Rect.zero(),
     priv show_buttons: bool = false,
+    /// Empty when the box is not offered or does not fit.
+    priv remember_row: ui.Rect = ui.Rect.zero(),
     priv cancel_btn: ui.Rect = ui.Rect.zero(),
     priv confirm_btn: ui.Rect = ui.Rect.zero(),
 }
@@ -2700,11 +2703,17 @@ priv fn paste_card_layout(state: PaneState, prompt: SafePastePrompt, pane_width:
             } else {
                 preview_h = 0.0
             }
+            let remembers = (state.multiline_paste is .AskOrRemember) && !prompt.has_control && !prompt.has_bracket_end
+                && height + spec.gap + PASTE_REMEMBER_H <= room
+            if remembers { height += spec.gap + PASTE_REMEMBER_H }
             let card = ui.Rect.new((pane_width - width) * 0.5, (pane_height - height) * 0.5, width, height)
             let button_w = (inner - PASTE_ACTION_GAP) * 0.5
             let cancel_btn = ui.Rect.new(card.x + spec.padding_x, card.bottom() - spec.padding_y - PASTE_ACTION_H, button_w, PASTE_ACTION_H)
+            let remember_row = if remembers {
+                ui.Rect.new(cancel_btn.x, cancel_btn.y - spec.gap - PASTE_REMEMBER_H, inner, PASTE_REMEMBER_H)
+            } else { ui.Rect.zero() }
             return PasteCardLayout {
-                spec, detail: move detail, detail_h, preview, preview_h, card, show_buttons: true,
+                remember_row, spec, detail: move detail, detail_h, preview, preview_h, card, show_buttons: true,
                 cancel_btn, confirm_btn: cancel_btn.offset(button_w + PASTE_ACTION_GAP, 0.0),
             }
         }
@@ -3148,6 +3157,29 @@ priv fn emit_paste_actions<Msg>(
     }
 }
 
+/// Looks like the box in the close prompts.
+priv fn emit_paste_remember<Msg>(mut v: ui.View<Msg>, state: PaneState, ticked: bool, panel: ui.Color, dark: bool) {
+    let t = ui.kit.kit_theme(if dark { .Dark } else { .Light })
+    let hovering = state.overlay_hover == .Some(.PasteRemember)
+    v.row("remember", ui.Box { w: .Fill, h: .Fixed { pt: PASTE_REMEMBER_H }, gap: 8.0, align: .Center }) { mut v =>
+        v.row("box", ui.Box {
+            style: v.style(ui.Style {
+                radius: 4.0, overlay: true,
+                bg: .Some(if ticked { t.accent } else { ui.Color.over_srgb(panel, t.text, if hovering { 0.10 } else { 0.03 }) }),
+                border: if ticked { .None } else { .Some(t.subtle.with_alpha(0.80)) },
+                border_w: if ticked { 0.0 } else { 1.5 },
+            }),
+            w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center,
+        }) { mut v =>
+            if ticked { emit_overlay_icon(mut v, "checkmark", "✓", 16.0, 11.0, ui.Color.from_rgb(0xFFFFFF, 1.0)) }
+        }
+        v.text("label", "Remember this choice", v.style(ui.Style {
+            color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR), text_trim: .Cap,
+        }))
+    }
+}
+
 priv fn emit_regular_paste<Msg>(
     mut v: ui.View<Msg>, state: PaneState, prompt: SafePastePrompt, layout: PasteCardLayout, appearance: ThemeKind,
 ) {
@@ -3178,6 +3210,7 @@ priv fn emit_regular_paste<Msg>(
     if layout.preview_h > 0.0 {
         emit_paste_preview(mut v, state, prompt, layout, panel, dark, quiet)
     }
+    if layout.remember_row.h > 0.0 { emit_paste_remember(mut v, state, prompt.remember, panel, dark) }
     emit_paste_actions(mut v, state, layout, panel, dark, risky)
 }
 

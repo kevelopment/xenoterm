@@ -46,6 +46,17 @@ pub struct SafePastePrompt {
     has_control: bool,
     has_bracket_end: bool,
     presented: bool = false,
+    /// The "Remember this choice" box is ticked.
+    remember: bool = false,
+}
+
+/// Pastes with control bytes always ask. This is for those that only have several lines.
+@derive(Copy, Eq, Show)
+pub enum MultilinePaste {
+    Ask,
+    /// Also offers to remember the choice, which the host gets as `PaneAction.RememberPaste`.
+    AskOrRemember,
+    Paste,
 }
 
 /// At most one modal or transient overlay can be open at a time.
@@ -117,6 +128,8 @@ pub enum PaneAction {
     CopyText(str),
     OpenLink(LinkTarget),
     RequestPaste,
+    /// The user ticked "Remember this choice" and pasted several lines.
+    RememberPaste,
     Bell,
     TitleChanged(str),
     CwdChanged(str),
@@ -128,7 +141,7 @@ pub enum PaneAction {
 priv const se_MAX_ITERM2_COPY_B64_BYTES: u64 = 1_048_576u64
 
 @derive(Copy, Eq)
-priv enum OverlayHit { FindBody, FindCase, FindPrev, FindNext, FindClose, PasteCancel, PasteConfirm }
+priv enum OverlayHit { FindBody, FindCase, FindPrev, FindNext, FindClose, PasteCancel, PasteConfirm, PasteRemember }
 
 /// Complete state of one terminal pane.
 pub struct PaneState {
@@ -212,6 +225,7 @@ pub struct PaneState {
     pub dim_alpha: f32 = 0.0,
     pub cursor_blink_enabled: bool = true,
     pub copy_on_select: bool = false,
+    pub multiline_paste: MultilinePaste = .Ask,
     /// When `true`, rows with RTL or Arabic-Indic scalars reorder visually via `vt.bidi_reorder_line`
     /// with `L4` bracket mirroring during rendering and pointer-column mapping (disabled by default
     /// so multi-pane TUIs and apps performing their own visual reordering remain untouched until
@@ -3138,6 +3152,7 @@ priv fn se_paste_hit(state: PaneState, x: f32, y: f32) -> Option<OverlayHit> {
     if layout.show_buttons {
         if layout.cancel_btn.contains(x, y) { return .Some(.PasteCancel) }
         if layout.confirm_btn.contains(x, y) { return .Some(.PasteConfirm) }
+        if layout.remember_row.contains(x, y) { return .Some(.PasteRemember) }
     }
     .None
 }
@@ -3249,6 +3264,14 @@ priv fn se_handle_safepaste_input(
                         se_flush_safepaste_deferred(mut state, mut actions, true)
                     }
                     .PasteConfirm => state.confirm_paste(mut actions),
+                    .PasteRemember => {
+                        let prev: Overlay = std.mem.replace(mut state.overlay, Overlay.None)
+                        state.overlay = match move prev {
+                            .SafePaste(prompt) => Overlay.SafePaste(SafePastePrompt { remember: !prompt.remember, ..prompt }),
+                            other => move other,
+                        }
+                        state.dirty = true
+                    }
                     _ => {}
                 }
             }
@@ -3889,6 +3912,12 @@ pub fn PaneState.handle_input(
                     }
                 }
                 .Unsafe { has_newline: _, has_control, has_bracket_end } => {
+                    if (state.multiline_paste is .Paste) && !has_control && !has_bracket_end {
+                        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                        vt.encode_paste_into(candidate, bracketed, mut out)
+                        actions.push(PaneAction.SendBytes(move out))
+                        return
+                    }
                     se_open_safepaste(mut state, text, has_control, has_bracket_end)
                 }
             }
@@ -3995,6 +4024,7 @@ pub fn PaneState.mark_presented(mut state: PaneState) {
                 has_control: prompt.has_control,
                 has_bracket_end: prompt.has_bracket_end,
                 presented: true,
+                remember: prompt.remember,
             })
         }
         other => {
@@ -4017,6 +4047,7 @@ pub fn PaneState.confirm_paste(mut state: PaneState, mut actions: Vec<PaneAction
             if out.len() > 0u64 {
                 actions.push(PaneAction.SendBytes(move out))
             }
+            if prompt.remember { actions.push(PaneAction.RememberPaste) }
             state.dirty = true
         }
         other => {

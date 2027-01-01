@@ -69,6 +69,7 @@ priv struct BtConfig {
     priv confirm_quit: bool = true,
     priv copy_on_select: bool = false,
     priv clipboard_write: BtClipboardPolicy = .Ask,
+    priv confirm_paste: bool = true,
     priv bell_visual: bool = true,
     priv bell_haptic: bool = true,
     priv cursor_blink: bool = true,
@@ -338,6 +339,9 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "copy_on_select" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.copy_on_select = v
+        },
+        "confirm_paste" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.confirm_paste = v
         },
         "clipboard_write" => match val {
             .Str(s) => match cfg_parse_clipboard_policy(s) {
@@ -987,6 +991,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         confirm_quit,
         copy_on_select,
         clipboard_write,
+        confirm_paste,
         bell_visual,
         bell_haptic,
         cursor_blink,
@@ -1021,6 +1026,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         confirm_quit: d_confirm_quit,
         copy_on_select: d_copy_on_select,
         clipboard_write: d_clipboard_write,
+        confirm_paste: d_confirm_paste,
         bell_visual: d_bell_visual,
         bell_haptic: d_bell_haptic,
         cursor_blink: d_cursor_blink,
@@ -1099,6 +1105,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || clipboard_write != d_clipboard_write {
         cfg_push_kv_str(mut out, "clipboard_write", cfg_clipboard_policy_str(clipboard_write))
+    }
+    if include_defaults || confirm_paste != d_confirm_paste {
+        cfg_push_kv_bool(mut out, "confirm_paste", confirm_paste)
     }
     if include_defaults || bell_visual != d_bell_visual {
         cfg_push_kv_bool(mut out, "bell_visual", bell_visual)

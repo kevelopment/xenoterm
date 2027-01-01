@@ -3121,6 +3121,45 @@ test "SafePaste requires a fresh down after presentation and release on the same
     assert pane.overlay is .None && pane.overlay_press is .None
     assert set_collect_sent(actions) == "\x1b[200~one\ntwo\x1b[201~"
 
+    // The box is offered only when the host asks for it, and never for control bytes.
+    assert layout.remember_row.h == 0.0
+    pane.multiline_paste = .AskOrRemember
+    for (text, offered) in [("one\ntwo", true), ("one\ntwo\x1b[201~", false), ("a\x07b", false)] {
+        pane.handle_input(.Paste(text.clone()), 16, mut actions)
+        let .SafePaste(asked) = pane.overlay else { assert false; return }
+        assert (paste_card_layout(pane, asked, 480.0, 320.0).remember_row.h > 0.0) == offered
+        pane.cancel_overlay()
+    }
+    for (ticks, button_ok) in [(1u64, true), (2u64, true), (1u64, false)] {
+        actions.clear()
+        pane.handle_input(.Paste("one\ntwo"), 16, mut actions)
+        pane.mark_presented()
+        let .SafePaste(asked) = pane.overlay else { assert false; return }
+        let box = paste_card_layout(pane, asked, 480.0, 320.0)
+        for _ in 0u64..ticks {
+            pane.handle_input(overlay_down(box.remember_row), 16, mut actions)
+            pane.handle_input(overlay_up(box.remember_row), 16, mut actions)
+        }
+        assert pane.overlay is .SafePaste(_) && actions.is_empty()
+        let button = if button_ok { box.confirm_btn } else { box.cancel_btn }
+        pane.handle_input(overlay_down(button), 16, mut actions)
+        pane.handle_input(overlay_up(button), 16, mut actions)
+        assert pane.overlay is .None
+        let told = false
+        for act in actions { if act is .RememberPaste { told = true } }
+        assert told == (button_ok && ticks == 1u64)
+    }
+    // Once remembered, several lines go straight in and control bytes still ask.
+    pane.multiline_paste = .Paste
+    actions.clear()
+    pane.handle_input(.Paste("one\ntwo"), 16, mut actions)
+    assert pane.overlay is .None && set_collect_sent(actions) == "\x1b[200~one\ntwo\x1b[201~"
+    pane.handle_input(.Paste("one\ntwo\x1b[201~"), 16, mut actions)
+    assert pane.overlay is .SafePaste(_)
+    pane.cancel_overlay()
+    pane.multiline_paste = .Ask
+    actions.clear()
+
     // A held right button must not block left-clicking SafePaste actions, and set_metrics clears held press.
     set_feed_str(mut pane, "\x1b[?1000;1006h", 17, mut actions)
     pane.handle_input(.Paste("one\ntwo"), 17, mut actions)

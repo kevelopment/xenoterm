@@ -218,7 +218,7 @@ test "closing the last tab follows the tab setting, alone or beside other window
     }
 }
 
-test "every close prompt offers to remember its own setting" {
+test "every close and clipboard prompt offers to remember its own setting" {
     for kind in [BtConfirmKind.ClosePane(1u64), .CloseTab(1u64), .CloseLastTab] {
         assert confirm_alert_for(kind, 1u64, "").remember
         assert confirm_remember_key(kind) == .Some("confirm_close_tab")
@@ -227,15 +227,15 @@ test "every close prompt offers to remember its own setting" {
         assert confirm_alert_for(kind, 1u64, "").remember
         assert confirm_remember_key(kind) == .Some("confirm_quit")
     }
-    for kind in [BtConfirmKind.ImportGhostty, .ClipboardWrite] {
-        assert !confirm_alert_for(kind, 1u64, "").remember
-        assert confirm_remember_key(kind) is .None
-    }
+    assert confirm_alert_for(.ClipboardWrite, 0u64, "").remember
+    assert confirm_remember_key(.ClipboardWrite) == .Some("clipboard_write")
+    assert !confirm_alert_for(.ImportGhostty, 1u64, "").remember
+    assert confirm_remember_key(.ImportGhostty) is .None
     let m = cht_model()
     m.overlay = .Confirm { kind: .QuitApp, running_count: 1u64, title: "" }
     let (nodes, bytes) = cht_pack_a11y(m)
     assert cht_count_role_label(nodes.view_of(), bytes.view_of(), .Switch, "Remember this choice") == 1u64
-    m.overlay = .Confirm { kind: .ClipboardWrite, running_count: 0u64, title: "" }
+    m.overlay = .Confirm { kind: .ImportGhostty, running_count: 0u64, title: "" }
     let (cnodes, cbytes) = cht_pack_a11y(m)
     assert cht_count_role_label(cnodes.view_of(), cbytes.view_of(), .Switch, "Remember this choice") == 0u64
 }
@@ -265,6 +265,44 @@ test "the remembered choice is saved on confirm and dropped on cancel" {
         assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.EV_ALERT, ui.ALERT_REMEMBERED, 8i32, ui.ALERT_CONFIRM), "", mux, 4u64)
         assert !app.cfg.confirm_close_tab && app.cfg.confirm_close
         assert app.wins[0u64].model.ws.tabs.len() == 1u64
+    }
+    }
+}
+
+test "clipboard and paste choices are saved only when ticked and confirmed" {
+    provide { MultiPaneLayers } {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = ciot_temp_dir("remember-paste")?
+        defer { let _ = ciot_remove_tree(dir) }
+        let path = cio_join_rel(dir, "config.toml", '/')
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        for outcome in 0u64..3u64 {
+            std.sys.Fs.write(path, std.bytes.of_str("font_size = 14\n"))?
+            let .Some(app) = dmtm_bt_app() else { assert false; return }
+            defer bt_consume_app(move app)
+            let (cfg, store): (BtConfig, BtConfigStore) = cio_load(path)
+            app.cfg = move cfg
+            app.cfg_store = move store
+            app.wins[0u64].pending_clipboard = "text"
+            app.wins[0u64].model.overlay = .Confirm { kind: .ClipboardWrite, running_count: 0u64, title: "text", native_alert: ui.AlertId.from_raw(9i32) }
+            let ticked: u32 = if outcome == 1u64 { 0u32 } else { ui.ALERT_REMEMBERED }
+            let button: i32 = if outcome == 2u64 { ui.ALERT_CANCEL } else { ui.ALERT_CONFIRM }
+            assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.EV_ALERT, ticked, 9i32, button), "", mux, 1u64)
+            let (saved, _): (BtConfig, BtConfigStore) = cio_load(path)
+            assert saved.clipboard_write == (if outcome == 0u64 { BtClipboardPolicy.Allow } else { .Ask })
+            assert saved.confirm_paste && saved.confirm_close_tab && saved.confirm_quit
+
+            // The pane reports a ticked and confirmed paste; a second report must not turn it on again.
+            let pane_id = app.wins[0u64].model.panes[0u64].id
+            for _ in 0u64..2u64 {
+                let acts: Vec<ui.terminal.PaneAction> = [.RememberPaste]
+                bt_dispatch_pane_actions(mut app, 1u64, pane_id, mut acts, mux, 2u64, false, true)
+                bt_drain_win_msgs(mut app, 1u64, mux, 2u64)
+                let (after, _): (BtConfig, BtConfigStore) = cio_load(path)
+                assert !after.confirm_paste && app.wins[0u64].model.panes[0u64].state.multiline_paste is .Paste
+            }
+        }
     }
     }
 }

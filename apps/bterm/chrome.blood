@@ -205,6 +205,7 @@ priv enum BtMsg {
     ToggleShellIntegration,
     SetOptionAsAlt(vt.OptionAsAlt),
     ToggleCopyOnSelect,
+    ToggleConfirmPaste,
     SetClipboardWrite(BtClipboardPolicy),
     ToggleConfirmClose,
     ToggleConfirmCloseTab,
@@ -3137,6 +3138,9 @@ priv fn bt_settings_terminal(m: BtWinModel, pal: ChPalette, width: f32, mut v: u
             ]
             ch_settings_segments(mut v, "clip_write", pal, "Clipboard writes", cw_opts,
                 "From terminal programs", seg_layout)
+            ch_inset_divider(mut v, "before_paste", pal)
+            ch_settings_toggle(mut v, "confirm_paste", pal, "Confirm before pasting several lines",
+                m.cfg.confirm_paste, .ToggleConfirmPaste)
         }
     }
 }
@@ -3673,12 +3677,13 @@ priv fn confirm_heading(kind: BtConfirmKind) -> str {
     }
 }
 
-/// The setting that "Remember this choice" turns off, for the dialogs that offer it.
+/// The setting that "Remember this choice" changes, for the dialogs that offer it.
 priv fn confirm_remember_key(kind: BtConfirmKind) -> Option<str> {
     match kind {
         .ClosePane(_) | .CloseTab(_) | .CloseTabs { .. } | .CloseLastTab => .Some("confirm_close_tab"),
         .CloseWindow | .QuitApp => .Some("confirm_quit"),
-        .ImportGhostty | .ClipboardWrite => .None,
+        .ClipboardWrite => .Some("clipboard_write"),
+        .ImportGhostty => .None,
     }
 }
 

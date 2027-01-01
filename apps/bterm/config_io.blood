@@ -186,6 +186,7 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         confirm_quit: cfg.confirm_quit,
         copy_on_select: cfg.copy_on_select,
         clipboard_write: cfg.clipboard_write,
+        confirm_paste: cfg.confirm_paste,
         bell_visual: cfg.bell_visual,
         bell_haptic: cfg.bell_haptic,
         cursor_blink: cfg.cursor_blink,

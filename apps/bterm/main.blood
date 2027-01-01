@@ -719,7 +719,7 @@ priv fn dm_dispatch_actions(
                 }
             }
             // `ui.Window` does not yet expose a runtime cwd setter; `bterm` is single-pane.
-            .CwdChanged(_) | .TmuxControl(_) => {}
+            .CwdChanged(_) | .TmuxControl(_) | .RememberPaste => {}
         }
     }
     transport
@@ -3133,6 +3133,7 @@ priv fn bt_apply_pane_config(
     pane.state.bg_alpha = bt_effective_bg_alpha(cfg)
     pane.state.cursor_blink_enabled = cfg.cursor_blink
     pane.state.copy_on_select = cfg.copy_on_select
+    pane.state.multiline_paste = if cfg.confirm_paste { .AskOrRemember } else { .Paste }
     pane.state.set_option_as_alt(bt_effective_option_as_alt(cfg, platform))
     pane.state.mono_face = reg_face
     pane.state.bold_face = bold_face
@@ -3440,6 +3441,7 @@ priv fn bt_apply_pane_action(
                 }
             }
         }
+        .RememberPaste => { if cfg.confirm_paste { win.model.pending_msgs.push(.ToggleConfirmPaste) } }
         .TmuxControl(_) => {}
         other => return .Some(move other),
     }
@@ -3541,6 +3543,7 @@ priv fn bt_spawn_pane(
     state.bg_alpha = bt_effective_bg_alpha(app.cfg)
     state.cursor_blink_enabled = app.cfg.cursor_blink
     state.copy_on_select = app.cfg.copy_on_select
+    state.multiline_paste = if app.cfg.confirm_paste { .AskOrRemember } else { .Paste }
     state.set_option_as_alt(bt_effective_option_as_alt(app.cfg, app.platform))
     state.mono_face = reg_face
     state.bold_face = bold_face
@@ -5506,6 +5509,11 @@ priv fn bt_handle_msg(
             bt_persist_field(mut app, win_id, "copy_on_select", raw, false, now_ns)
             bt_apply_config_all(mut app, mux, now_ns, false)
         }
+        .ToggleConfirmPaste => {
+            app.cfg.confirm_paste = !app.cfg.confirm_paste
+            bt_persist_field(mut app, win_id, "confirm_paste", if app.cfg.confirm_paste { "true" } else { "false" }, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
         .SetClipboardWrite(next) => {
             if next != app.cfg.clipboard_write {
                 app.cfg.clipboard_write = next
@@ -5664,8 +5672,13 @@ priv fn bt_handle_msg(
             }
             // Saved before anything closes, so quitting cannot lose it.
             if remembered is .Some(key) {
-                if key == "confirm_quit" { app.cfg.confirm_quit = false } else { app.cfg.confirm_close_tab = false }
-                bt_persist_field(mut app, win_id, key, "false", false, now_ns)
+                if key == "clipboard_write" {
+                    app.cfg.clipboard_write = .Allow
+                    bt_persist_field(mut app, win_id, key, cfg_clipboard_policy_str(.Allow), true, now_ns)
+                } else {
+                    if key == "confirm_quit" { app.cfg.confirm_quit = false } else { app.cfg.confirm_close_tab = false }
+                    bt_persist_field(mut app, win_id, key, "false", false, now_ns)
+                }
                 bt_apply_config_all(mut app, mux, now_ns, false)
             }
             if kind_opt is .Some(kind) {
