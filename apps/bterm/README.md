@@ -49,7 +49,7 @@ blood build --dev bterm.main -o /tmp/bterm
 - `--cols <n>` / `--rows <n>` — Target column/row count (default `100`x`30`; interactive windows resize after font measurement)
 - `--screenshot <path>` — Render one headless 2x PNG and exit
 - `--headless-mode <m>` — Initial view for `--demo --screenshot`: `terminal`, `settings`, `palette`, or `splits`
-- `-V`, `--version` — Print version (`xeno 0.1.3`) and exit
+- `-V`, `--version` — Print version (`xeno 0.1.4`) and exit
 - `-h`, `--help` — Print usage and exit
 
 ## Module map
