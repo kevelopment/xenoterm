@@ -7,7 +7,6 @@
 # Options:
 #   --dev                  Build `Xenoterm Dev.app` (io.github.kevelopment.xenoterm.dev)
 #   --release              Require timestamped hardened-runtime signing (no ad-hoc/dev fallback)
-#   --universal            Build for Apple silicon and Intel, joined in one binary
 #   --dmg                  Also write `<out>/Xenoterm-<version>.dmg` and its `.sha256`
 #   --no-build             Reuse the existing staged binary at `<out>/bterm.stage`
 #   --stage-only <bin> <app.app>  Package an already-built binary into `<app.app>` without compiling
@@ -67,7 +66,6 @@ validate_app_dest() {
 DEV_MODE=0
 RELEASE_MODE=0
 DO_BUILD=1
-UNIVERSAL=0
 DO_DMG=0
 UNSIGNED="${BTERM_UNSIGNED:-0}"
 STAGE_ONLY=0
@@ -89,7 +87,6 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dev) DEV_MODE=1; shift ;;
     --release) RELEASE_MODE=1; shift ;;
-    --universal) UNIVERSAL=1; shift ;;
     --dmg) DO_DMG=1; shift ;;
     --no-build) DO_BUILD=0; shift ;;
     --unsigned) UNSIGNED=1; shift ;;
@@ -148,7 +145,7 @@ done
 [[ "$(uname -s)" == "Darwin" ]] || die "macOS (Darwin) is required to build Xenoterm.app"
 [[ "$DEV_MODE" == "1" && "$RELEASE_MODE" == "1" ]] && die_usage "--dev and --release are mutually exclusive"
 [[ "$STAGE_ONLY" == "1" && ( "$DO_INSTALL" == "1" || -n "$UPDATE_BIN" ) ]] && die_usage "--stage-only cannot be combined with --install or --update-bin"
-[[ "$STAGE_ONLY" == "1" && ( "$UNIVERSAL" == "1" || "$DO_DMG" == "1" ) ]] && die_usage "--stage-only cannot be combined with --universal or --dmg"
+[[ "$STAGE_ONLY" == "1" && "$DO_DMG" == "1" ]] && die_usage "--stage-only cannot be combined with --dmg"
 [[ "$RELEASE_MODE" == "1" && "$UNSIGNED" == "1" ]] && die_usage "--release cannot be combined with --unsigned"
 [[ "$RELEASE_MODE" == "1" && "$SIGN_ID" == "-" ]] && die_usage "--release cannot use ad-hoc signing (--sign-id -)"
 
@@ -361,17 +358,10 @@ if [[ "$DO_BUILD" == "1" ]]; then
   export MACOSX_DEPLOYMENT_TARGET
   BUILD_ARGS=(build bterm.main)
   [[ "$DEV_MODE" == "1" ]] && BUILD_ARGS=(build --dev bterm.main)
-  if [[ "$UNIVERSAL" == "1" ]]; then
-    PIDS=()
-    for arch in aarch64 x86_64; do
-      (cd "$REPO_ROOT" && "$BLOOD_BIN" --db "$DB_DIR-$arch" "${BUILD_ARGS[@]}" --target "$arch-apple-darwin" -o "$BIN_STAGE.$arch") &
-      PIDS+=("$!")
-    done
-    for pid in "${PIDS[@]}"; do wait "$pid" || die "a build for --universal failed"; done
-    lipo -create "$BIN_STAGE.aarch64" "$BIN_STAGE.x86_64" -output "$BIN_STAGE"
-  else
-    (cd "$REPO_ROOT" && "$BLOOD_BIN" --db "$DB_DIR" "${BUILD_ARGS[@]}" -o "$BIN_STAGE")
-  fi
+  # Apple silicon only, tuned for the M1 family (the compiler default for this target).
+  # Set BLOOD_CPU to override, e.g. `native` on this machine.
+  export BLOOD_CPU="${BLOOD_CPU:-apple-m1}"
+  (cd "$REPO_ROOT" && "$BLOOD_BIN" --db "$DB_DIR" "${BUILD_ARGS[@]}" --target aarch64-apple-darwin -o "$BIN_STAGE")
 elif [[ "$STAGE_ONLY" != "1" ]]; then
   mkdir -p "$OUT_DIR"
 fi

@@ -40,7 +40,7 @@ lot about Blood, and that it gets no further says a lot about how good Ghostty i
 
 ### Download
 
-An early version for macOS 15 or later, on Apple silicon and Intel.
+An early version for macOS 15 or later, on Apple silicon.
 
 1. Download [Xenoterm-0.1.4.dmg](https://github.com/kevelopment/xenoterm/releases/download/v0.1.4/Xenoterm-0.1.4.dmg) and
    [its checksum](https://github.com/kevelopment/xenoterm/releases/download/v0.1.4/Xenoterm-0.1.4.dmg.sha256) into the same
@@ -122,7 +122,7 @@ bash apps/bterm/scripts/package-mac.sh --dev --out target/xenoterm-dev   # build
 blood test apps/bterm/   # runs the tests
 ```
 
-Without `--dev` you get the release app. `--universal --dmg` builds it for Apple silicon and Intel and packs it as a
+Without `--dev` you get the release app, built for Apple silicon (`BLOOD_CPU=apple-m1` unless set). `--dmg` packs it as a
 disk image with a checksum. If `blood` is not in your `PATH`, add `--blood ~/.blood/bin/blood`.
 Features, keys and settings are in [apps/bterm](apps/bterm/README.md).
 
