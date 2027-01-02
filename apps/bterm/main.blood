@@ -79,6 +79,8 @@ priv extern service BtWinHostSys {
     @target(os: "macos")
     fn hold_window(host: u64, on: u64) -> u64 = "blood_mac_hold_window"
     @target(os: "macos")
+    fn titlebar_double_click(host: u64) -> u64 = "blood_mac_titlebar_double_click"
+    @target(os: "macos")
     fn key_label(key_code: u64) -> u64 = "blood_mac_key_label"
     @target(os: "macos")
     fn system_hotkey(key_code: u64, mods: u64) -> u64 = "blood_mac_system_hotkey"
@@ -2099,6 +2101,10 @@ priv struct BtWin {
     priv chrome_buttons_down: u8 = 0u8,
     /// The tab clicked last and when, to tell a double click.
     priv tab_click: Option<(u64, u64)> = .None,
+    /// The last press on empty top bar space, to tell a double click that zooms the window.
+    bar_click: Option<u64> = .None,
+    /// A double click on the top bar asked for a zoom. The frame loop makes the host call.
+    zoom_pending: bool = false,
     /// Keys that closed an overlay and may still be down. Their repeats and release reach nothing.
     priv closing_keys: Vec<i32> = [],
     pane_buttons_down: u8 = 0u8,
@@ -5796,6 +5802,15 @@ priv fn bt_scene_input(mut win: BtWin, ev: ui.engine.HostEvent, ptr_x: f32, ptr_
     }
 }
 
+/// Zooms the window after a double click on the top bar. The host call is made here, in the frame loop,
+/// because the event handler has no host. Only macOS asks: Windows handles a caption double click itself.
+priv fn bt_zoom_on_double_click(mut win: BtWin) needs { BtWinHostSys } {
+    if !win.zoom_pending { return }
+    win.zoom_pending = false
+    if !(std.os.target() is .MacOs) { return }
+    let _ = BtWinHostSys.titlebar_double_click(win.sh.host_handle())
+}
+
 priv fn unfocus_window(
     mut app: BtApp,
     wi: u64,
@@ -6555,6 +6570,11 @@ priv fn bt_handle_host_event(
                 return true
             }
             app.wins[wi].chrome_buttons_down = app.wins[wi].chrome_buttons_down & inv_bit
+            if bt_bar_empty_at(app.wins[wi].model, app.wins[wi].scene, px, py) {
+                if bt_bar_double_click(mut app.wins[wi].bar_click, now_ns) { app.wins[wi].zoom_pending = true }
+            } else {
+                app.wins[wi].bar_click = .None
+            }
             app.wins[wi].bar_press_active = true
             app.wins[wi].last_ptr_in_bar = true
             td_press(mut app.wins[wi], px, py)
@@ -7478,6 +7498,7 @@ priv fn bt_run_app_inner(
                     }
                     bt_sync_cursor_and_ime(mut app.wins[wi], false)
                     td_hold_window(mut app.wins[wi])
+                    bt_zoom_on_double_click(mut app.wins[wi])
                 }
             }
         }

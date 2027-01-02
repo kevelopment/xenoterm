@@ -83,6 +83,13 @@ priv fn rn_click(mut last: Option<(u64, u64)>, raw: u64, now_ns: u64) -> bool {
     again
 }
 
+/// Counts a press on empty top bar space. Returns whether it completes a double click.
+priv fn bt_bar_double_click(mut last: Option<u64>, now_ns: u64) -> bool {
+    let again = if last is .Some(at) { now_ns.saturating_sub(at) <= RN_DOUBLE_NS } else { false }
+    last = if again { .None } else { .Some(now_ns) }
+    again
+}
+
 /// The field, whose "line" child starts where its text does.
 priv fn rn_id(m: BtWinModel) -> ui.Id {
     let root = ui.key("bt_root")

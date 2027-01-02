@@ -98,6 +98,8 @@ blood build --dev bterm.main -o /tmp/bterm
   Double-click a tab, or press `Cmd+Shift+R` (`Ctrl+Shift+R` elsewhere, `rename_tab` in `[keys]`), to rename the active tab in
   place. Enter or a click elsewhere saves, Escape cancels, and an empty name brings the automatic title back.
   Drag a tab up or down, or sideways in the top bar, to move it; Escape cancels.
+  Double-click empty space in the top bar to zoom the window, and again to restore it (macOS, following
+  the "Double-click a window's title bar to" setting).
   Each row shows the agent (Claude, omp or pi), the folder and the branch.
   Settings > Appearance > Tab bar picks the top bar, a solid sidebar, or a glass one
   (`sidebar_glass = true`, macOS).

@@ -4793,6 +4793,21 @@ uint64_t blood_mac_hold_window(uint64_t host, uint64_t on) {
     return 1;
 }
 
+/// A double click on the title bar: zooms the window, minimizes it, or does nothing, as the system
+/// "Double-click a window's title bar to" setting says. Zoom is the default.
+uint64_t blood_mac_titlebar_double_click(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->window || ![NSThread isMainThread]) return 0;
+    NSString *action = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
+    if ([action isEqualToString:@"None"]) return 1;
+    if ([action isEqualToString:@"Minimize"]) {
+        [s->window miniaturize:nil];
+    } else {
+        [s->window zoom:nil];
+    }
+    return 1;
+}
+
 /// What the key at `key_code` types without modifiers on the current keyboard layout, in upper case;
 /// 0 when it types nothing visible.
 uint64_t blood_mac_key_label(uint64_t key_code) {

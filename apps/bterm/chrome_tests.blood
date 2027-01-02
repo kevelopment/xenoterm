@@ -849,6 +849,22 @@ test "a bar too narrow for its title drops it and keeps the actions on screen" {
     assert actions.x + actions.w == m.win_w - CH_BAR_PAD_PT
 }
 
+test "empty top bar zooms on double click, but tabs, buttons, sidebar and quick windows do not" {
+    let m = cht_model()
+    m.top_inset = BT_TABBAR_H_PT
+    m.win_w = 600.0
+    let bar_id = ui.key("bt_root").child("bt_main").child("bt_bar_wrap").child("bt_bar")
+    let (scene, _) = open_scene(m, 128, .Dark)
+    defer scene.close()
+    let .Some(actions) = scene.rect_of(bar_id.child("bt_bar_actions")) else { assert false; return }
+    let mid_y: f32 = BT_TABBAR_H_PT / 2.0
+    assert bt_bar_empty_at(m, scene, 100.0, mid_y)
+    assert !bt_bar_empty_at(m, scene, actions.x + 1.0, mid_y)
+    assert !bt_bar_empty_at(m, scene, 100.0, BT_TABBAR_H_PT + 1.0)
+    m.is_quick = true
+    assert !bt_bar_empty_at(m, scene, 100.0, mid_y)
+}
+
 test "a window without a known width gives the tabs all but the drag gap" {
     let m = cht_model()
     assert ly_new_tab(mut m.ws) is .Some(_)

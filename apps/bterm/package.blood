@@ -42,6 +42,7 @@ Package {
             "blood_mac_take_drop",
             "blood_mac_capture_keys",
             "blood_mac_hold_window",
+            "blood_mac_titlebar_double_click",
             "blood_mac_key_label",
             "blood_mac_system_hotkey",
             "blood_mac_show_menu",

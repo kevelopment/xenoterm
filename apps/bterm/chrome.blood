@@ -384,6 +384,27 @@ priv fn bt_chrome_bar_height(m: BtWinModel) -> f32 {
     }
 }
 
+/// Whether `(x, y)` is empty top bar, where a double click zooms the window: not a tab, the rename
+/// field or the action buttons, and not the sidebar or a full-window overlay.
+priv fn bt_bar_empty_at(m: BtWinModel, scene: ui.Scene<BtMsg>, x: f32, y: f32) -> bool {
+    let bar_h = bt_chrome_bar_height(m)
+    if m.is_quick || !(bar_h > 0.0 && y < bar_h) || x < bt_sidebar_w(m) { return false }
+    let plain: bool = match m.overlay {
+        .None | .Search { .. } | .Rename { .. } => true,
+        .Palette { .. } | .Settings { .. } | .Confirm { .. } => false,
+    }
+    if !plain { return false }
+    let bar_id = ui.key("bt_root").child("bt_main").child("bt_bar_wrap").child("bt_bar")
+    for id in [bar_id.child("bt_tabs"), bar_id.child("rename"), bar_id.child("bt_bar_actions")] {
+        let hit: bool = match scene.rect_of(id) {
+            .Some(r) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h,
+            .None => false,
+        }
+        if hit { return false }
+    }
+    true
+}
+
 priv fn ch_push_hit_rect(mut out: Vec<f32>, r: ui.Rect) {
     if std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
         && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)

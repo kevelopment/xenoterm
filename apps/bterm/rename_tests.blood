@@ -121,6 +121,14 @@ test "two quick clicks on one tab are a double click" {
     assert !rn_click(mut last, 2, 4000 + 2 * RN_DOUBLE_NS)
 }
 
+test "two quick presses on empty top bar are a double click, and a third starts over" {
+    let last: Option<u64> = .None
+    assert !bt_bar_double_click(mut last, 1000)
+    assert bt_bar_double_click(mut last, 1000 + RN_DOUBLE_NS)
+    assert !bt_bar_double_click(mut last, 2000 + RN_DOUBLE_NS)
+    assert !bt_bar_double_click(mut last, 3000 + 2 * RN_DOUBLE_NS)
+}
+
 test "keys edit the name and never reach the terminal, and a click elsewhere saves" {
     provide { tls.Disabled } {
     provide { MultiPaneLayers } {
